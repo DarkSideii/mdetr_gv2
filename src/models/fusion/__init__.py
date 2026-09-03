@@ -1,3 +1,3 @@
-from .text_guided_pan import TextGuidedPAN
+from .visual_pan import VisualPAN
 
-__all__ = ["TextGuidedPAN"]
+__all__ = ["VisualPAN"]

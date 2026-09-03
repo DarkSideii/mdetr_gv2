@@ -10,15 +10,16 @@ from torch import nn
 class DynamicQueryBatch:
     content: torch.Tensor
     reference_boxes: torch.Tensor
-    token_logits: torch.Tensor
+    encoder_token_logits: torch.Tensor
     objectness_logits: torch.Tensor
+    grounding_confidence: torch.Tensor
     seed_scores: torch.Tensor
     indices: torch.Tensor
     query_mask: torch.Tensor
 
 
 class DynamicQuerySelector(nn.Module):
-    """Create padded, image-dependent decoder queries from encoder candidates."""
+    """Create padded decoder queries from open-vocabulary dense encoder candidates."""
 
     def __init__(
         self,
@@ -94,15 +95,16 @@ class DynamicQuerySelector(nn.Module):
         memory_padding_mask: torch.Tensor,
         valid_token_mask: torch.Tensor,
     ) -> DynamicQueryBatch:
-        batch, candidates, _ = memory.shape
+        batch, _, _ = memory.shape
         text_length = valid_token_mask.shape[1]
-        token_only = token_logits[..., :text_length].masked_fill(
+        masked_token_logits = token_logits[..., :text_length].masked_fill(
             ~valid_token_mask[:, None, :],
             torch.finfo(token_logits.dtype).min,
         )
-        token_prob = token_only.softmax(dim=-1)
-        phrase_score, token_id = token_prob.max(dim=-1)
-        score = objectness_logits.sigmoid() * phrase_score
+        full_logits = torch.cat((masked_token_logits, token_logits[..., -1:]), dim=-1)
+        full_probability = full_logits.softmax(dim=-1)
+        grounding_confidence, token_id = full_probability[..., :text_length].max(dim=-1)
+        score = objectness_logits.sigmoid() * grounding_confidence
         score = score.masked_fill(memory_padding_mask, -1.0)
 
         all_indices: list[torch.Tensor] = []
@@ -123,8 +125,9 @@ class DynamicQuerySelector(nn.Module):
         return DynamicQueryBatch(
             content=self._gather(memory, indices),
             reference_boxes=self._gather(proposal_boxes, indices),
-            token_logits=self._gather(token_logits, indices),
+            encoder_token_logits=self._gather(token_logits, indices),
             objectness_logits=objectness_logits.gather(1, indices),
+            grounding_confidence=grounding_confidence.gather(1, indices),
             seed_scores=score.gather(1, indices),
             indices=indices,
             query_mask=query_mask,

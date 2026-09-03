@@ -2,21 +2,20 @@ from __future__ import annotations
 
 from typing import Any
 
-import torch
 from torch import nn
 
-from mdetr_gv2.data.collate import NestedTensor
-from mdetr_gv2.models.backbone import CSPDarknetBackbone
-from mdetr_gv2.models.fusion import TextGuidedPAN
-from mdetr_gv2.models.heads import EncoderProposalHead, SoftTokenHead
-from mdetr_gv2.models.queries import DynamicQuerySelector
-from mdetr_gv2.models.text import FrozenCLIPTextEncoder
-from mdetr_gv2.models.transformer import DeformableDecoder, DeformableMultimodalEncoder
-from mdetr_gv2.models.transformer.multiscale import flatten_multiscale
+from ..data.collate import NestedTensor
+from .backbone import CSPDarknetBackbone
+from .fusion import VisualPAN
+from .heads import EncoderProposalHead
+from .queries import DynamicQuerySelector
+from .text import FrozenCLIPTextEncoder
+from .transformer import DeformableDecoder, DeformableMultimodalEncoder
+from .transformer.multiscale import flatten_multiscale
 
 
 class MDETRGv2(nn.Module):
-    """CSPDarknet + frozen CLIP + text-guided PAN + deformable encoder/decoder."""
+    """Open-vocabulary caption grounding with encoder-side predicted phrase fusion."""
 
     def __init__(
         self,
@@ -29,10 +28,10 @@ class MDETRGv2(nn.Module):
         d_model: int,
         num_heads: int,
         num_feature_levels: int,
+        neck_blocks: int,
         encoder_layers: int,
         decoder_layers: int,
         encoder_points: int,
-        decoder_self_points: int,
         decoder_cross_points: int,
         dim_feedforward: int,
         dropout: float,
@@ -58,7 +57,11 @@ class MDETRGv2(nn.Module):
             local_files_only=clip_local_files_only,
             frozen=clip_frozen,
         )
-        self.fusion = TextGuidedPAN(self.backbone.out_channels, d_model)
+        self.fusion = VisualPAN(
+            self.backbone.out_channels,
+            d_model,
+            num_blocks=neck_blocks,
+        )
         self.encoder = DeformableMultimodalEncoder(
             d_model=d_model,
             num_heads=num_heads,
@@ -71,7 +74,6 @@ class MDETRGv2(nn.Module):
             rope_base=rope_base,
             rope_scale=rope_scale,
         )
-        self.soft_token_head = SoftTokenHead(d_model)
         self.proposal_head = EncoderProposalHead(d_model)
         self.query_selector = DynamicQuerySelector(
             max_queries=max_queries,
@@ -83,7 +85,6 @@ class MDETRGv2(nn.Module):
             d_model=d_model,
             num_heads=num_heads,
             num_levels=num_feature_levels,
-            self_points=decoder_self_points,
             cross_points=decoder_cross_points,
             num_layers=decoder_layers,
             dim_feedforward=dim_feedforward,
@@ -93,45 +94,98 @@ class MDETRGv2(nn.Module):
             rope_scale=rope_scale,
         )
 
-    def forward(
+    def _encode(
         self,
         samples: NestedTensor,
         captions: list[str],
     ) -> dict[str, Any]:
         text = self.text(captions, samples.tensors.device)
         visual_features = self.backbone(samples.tensors)
-        fused = self.fusion(
-            visual_features,
-            text.token_features,
-            text.attention_mask,
-        )
-        multiscale = flatten_multiscale(fused, samples.mask)
-        memory = self.encoder(
+        visual_pyramid = self.fusion(visual_features)
+        multiscale = flatten_multiscale(visual_pyramid, samples.mask)
+
+        encoded = self.encoder(
             multiscale.memory,
             base_coordinates=multiscale.base_coordinates,
             reference_points=multiscale.reference_points,
             spatial_shapes=multiscale.spatial_shapes,
             level_start_index=multiscale.level_start_index,
+            valid_ratios=multiscale.valid_ratios,
             memory_padding_mask=multiscale.padding_mask,
             text_tokens=text.token_features,
-            text_attention_mask=text.attention_mask,
+            valid_token_mask=text.valid_token_mask,
         )
-
-        token_logits = self.soft_token_head(memory, text.token_features)
         objectness_logits, proposal_boxes = self.proposal_head(
-            memory,
+            encoded.memory,
             multiscale.base_coordinates,
         )
+        dense_query_mask = ~multiscale.padding_mask
+
+        return {
+            "text": text,
+            "multiscale": multiscale,
+            "memory": encoded.memory,
+            "grounding_logits": encoded.grounding_logits,
+            "intermediate_grounding_logits": encoded.intermediate_grounding_logits,
+            "objectness_logits": objectness_logits,
+            "proposal_boxes": proposal_boxes,
+            "dense_query_mask": dense_query_mask,
+        }
+
+    @staticmethod
+    def _encoder_public_outputs(state: dict[str, Any]) -> dict[str, Any]:
+        text = state["text"]
+        return {
+            "encoder_outputs": {
+                "pred_boxes": state["proposal_boxes"],
+                "pred_token_logits": state["grounding_logits"],
+                "pred_objectness": state["objectness_logits"],
+                "query_mask": state["dense_query_mask"],
+            },
+            "encoder_grounding_aux": [
+                {
+                    "pred_token_logits": logits,
+                    "query_mask": state["dense_query_mask"],
+                }
+                for logits in state["intermediate_grounding_logits"]
+            ],
+            "text_offsets": text.offsets,
+            "valid_token_mask": text.valid_token_mask,
+            "text_attention_mask": text.attention_mask,
+        }
+
+    def forward_encoder(
+        self,
+        samples: NestedTensor,
+        captions: list[str],
+    ) -> dict[str, Any]:
+        """Run only the visual/text path, multimodal encoder, and dense heads."""
+        return self._encoder_public_outputs(self._encode(samples, captions))
+
+    def forward(
+        self,
+        samples: NestedTensor,
+        captions: list[str],
+        *,
+        encoder_only: bool = False,
+    ) -> dict[str, Any]:
+        state = self._encode(samples, captions)
+        if encoder_only:
+            return self._encoder_public_outputs(state)
+        text = state["text"]
+        multiscale = state["multiscale"]
+        memory = state["memory"]
+
         queries = self.query_selector(
             memory=memory,
-            proposal_boxes=proposal_boxes,
-            token_logits=token_logits,
-            objectness_logits=objectness_logits,
+            proposal_boxes=state["proposal_boxes"],
+            token_logits=state["grounding_logits"],
+            objectness_logits=state["objectness_logits"],
             memory_padding_mask=multiscale.padding_mask,
             valid_token_mask=text.valid_token_mask,
         )
 
-        decoder_boxes = self.decoder(
+        decoded = self.decoder(
             queries.content,
             queries.reference_boxes,
             queries.query_mask,
@@ -140,32 +194,35 @@ class MDETRGv2(nn.Module):
             spatial_shapes=multiscale.spatial_shapes,
             level_start_index=multiscale.level_start_index,
             valid_ratios=multiscale.valid_ratios,
+            text_tokens=text.token_features,
+            valid_token_mask=text.valid_token_mask,
         )
 
         aux_outputs = [
             {
                 "pred_boxes": boxes,
-                "pred_token_logits": queries.token_logits,
+                "pred_token_logits": grounding_logits,
                 "query_mask": queries.query_mask,
                 "pred_seed_scores": queries.seed_scores,
             }
-            for boxes in decoder_boxes[:-1]
+            for boxes, grounding_logits in zip(
+                decoded.boxes[:-1],
+                decoded.grounding_logits[:-1],
+            )
         ]
 
-        return {
-            "pred_boxes": decoder_boxes[-1],
-            "pred_token_logits": queries.token_logits,
-            "pred_seed_scores": queries.seed_scores,
-            "pred_objectness": queries.objectness_logits,
-            "query_mask": queries.query_mask,
-            "aux_outputs": aux_outputs,
-            "encoder_outputs": {
-                "pred_boxes": queries.reference_boxes,
-                "pred_token_logits": queries.token_logits,
+        outputs = self._encoder_public_outputs(state)
+        outputs.update(
+            {
+                "pred_boxes": decoded.boxes[-1],
+                "pred_token_logits": decoded.grounding_logits[-1],
+                "pred_seed_scores": queries.seed_scores,
+                "pred_grounding_confidence": queries.grounding_confidence,
                 "pred_objectness": queries.objectness_logits,
                 "query_mask": queries.query_mask,
-            },
-            "text_offsets": text.offsets,
-            "valid_token_mask": text.valid_token_mask,
-            "text_attention_mask": text.attention_mask,
-        }
+                "selected_encoder_indices": queries.indices,
+                "selected_encoder_token_logits": queries.encoder_token_logits,
+                "aux_outputs": aux_outputs,
+            }
+        )
+        return outputs

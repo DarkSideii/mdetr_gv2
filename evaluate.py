@@ -6,10 +6,10 @@ import json
 
 import torch
 
-from mdetr_gv2.build import build_dataloaders, build_model
-from mdetr_gv2.config import get, load_config
-from mdetr_gv2.data.ontologies import get_ontology
-from mdetr_gv2.engine import evaluate
+from src.build import build_dataloaders, build_model
+from src.config import get, load_config
+from src.data.ontologies import get_ontology
+from src.engine import evaluate
 
 
 def _append_architecture_overrides(args: argparse.Namespace) -> list[str]:
@@ -18,7 +18,6 @@ def _append_architecture_overrides(args: argparse.Namespace) -> list[str]:
         "encoder_layers": "model.encoder.layers",
         "decoder_layers": "model.decoder.layers",
         "encoder_points": "model.encoder.num_points",
-        "decoder_self_points": "model.decoder.self_num_points",
         "decoder_cross_points": "model.decoder.cross_num_points",
         "position_mode": "model.position.mode",
     }
@@ -38,7 +37,6 @@ def main() -> int:
     parser.add_argument("--encoder-layers", type=int, default=None)
     parser.add_argument("--decoder-layers", type=int, default=None)
     parser.add_argument("--encoder-points", type=int, default=None)
-    parser.add_argument("--decoder-self-points", type=int, default=None)
     parser.add_argument("--decoder-cross-points", type=int, default=None)
     parser.add_argument(
         "--position-mode",

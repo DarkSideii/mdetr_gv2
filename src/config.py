@@ -93,20 +93,35 @@ def validate_config(config: dict[str, Any]) -> None:
     if feature_levels != 3:
         raise ConfigError("MDETR-Gv2 uses exactly P3, P4 and P5; num_feature_levels must be 3.")
 
+    d_model = int(get(config, "model.d_model", 256))
+    num_heads = int(get(config, "model.num_heads", 8))
+    if d_model <= 0 or num_heads <= 0 or d_model % num_heads != 0:
+        raise ConfigError("model.d_model must be positive and divisible by model.num_heads.")
+
     if bool(get(config, "model.use_p2", False)):
         raise ConfigError("P2 is not supported by the MDETR-Gv2 design.")
 
+    # A predefined vocabulary must never be an architectural model input.
+    for forbidden_key in ("model.class_phrases", "model.selected_classes", "model.vocabulary"):
+        if get(config, forbidden_key) is not None:
+            raise ConfigError(
+                f"{forbidden_key} is not allowed; the detector grounds the full caption token sequence."
+            )
+
+    neck_blocks = int(get(config, "model.neck.num_blocks", 2))
     encoder_layers = int(get(config, "model.encoder.layers", 3))
     decoder_layers = int(get(config, "model.decoder.layers", 6))
-    if encoder_layers < 1 or decoder_layers < 1:
-        raise ConfigError("Encoder and decoder layer counts must be positive.")
-
+    if min(neck_blocks, encoder_layers, decoder_layers) < 1:
+        raise ConfigError("Neck, encoder, and decoder depths must be positive.")
 
     encoder_points = int(get(config, "model.encoder.num_points", 4))
-    decoder_self_points = int(get(config, "model.decoder.self_num_points", 4))
     decoder_cross_points = int(get(config, "model.decoder.cross_num_points", 4))
-    if min(encoder_points, decoder_self_points, decoder_cross_points) < 1:
-        raise ConfigError("All deformable sampling-point counts must be positive.")
+    if min(encoder_points, decoder_cross_points) < 1:
+        raise ConfigError("Deformable encoder/cross-attention sampling points must be positive.")
+    if get(config, "model.decoder.self_num_points") is not None:
+        raise ConfigError(
+            "model.decoder.self_num_points is obsolete; decoder query self-attention is standard MHA."
+        )
 
     text_frozen = bool(get(config, "model.text.frozen", True))
     text_lr = float(get(config, "optimizer.lr_text_encoder", 1e-6))
@@ -118,9 +133,100 @@ def validate_config(config: dict[str, Any]) -> None:
     mode = str(get(config, "model.position.mode", "reference_rope")).casefold()
     if mode not in {"reference_rope", "sine_2d"}:
         raise ConfigError("model.position.mode must be reference_rope or sine_2d.")
+    if mode == "reference_rope" and (d_model // num_heads) % 4 != 0:
+        raise ConfigError(
+            "reference_rope requires the per-head dimension to be divisible by 4."
+        )
+    rope_base = float(get(config, "model.position.rope_base", 100.0))
+    rope_scale = float(get(config, "model.position.rope_scale", 88.0))
+    if rope_base <= 1.0 or rope_scale <= 0:
+        raise ConfigError("RoPE base must be > 1 and RoPE scale must be positive.")
+
+    token_negative_ratio = float(get(config, "loss.encoder_token_negative_ratio", 3.0))
+    if token_negative_ratio < 0:
+        raise ConfigError("loss.encoder_token_negative_ratio must be non-negative.")
+
+    obsolete_keys = (
+        "loss.weights.encoder_intermediate_token",
+        "loss.weights.objectness",
+        "loss.weights.l1",
+        "loss.weights.gsiou",
+        "loss.encoder_weight",
+        "loss.auxiliary_weight",
+        "training.phase1_epochs",
+    )
+    for key in obsolete_keys:
+        if get(config, key) is not None:
+            raise ConfigError(f"{key} is obsolete; use the phase-aware loss/training keys.")
+
+    for key in (
+        "loss.weights.encoder_token",
+        "loss.weights.encoder_intermediate_token_total",
+        "loss.weights.encoder_objectness",
+        "loss.weights.encoder_l1",
+        "loss.weights.encoder_gsiou",
+        "loss.weights.decoder_token",
+        "loss.weights.decoder_l1",
+        "loss.weights.decoder_gsiou",
+        "loss.weights.decoder_auxiliary",
+    ):
+        value = get(config, key)
+        if value is not None and float(value) < 0:
+            raise ConfigError(f"{key} must be non-negative.")
+
+    if get(config, "training.epochs") is not None:
+        raise ConfigError(
+            "training.epochs is obsolete; each phase has its own independent epoch count."
+        )
+
+    phase_defaults = {
+        "encoder_pretrain": 10,
+        "decoder_handoff": 2,
+        "joint": 38,
+        "localization": 10,
+    }
+    for name, default in phase_defaults.items():
+        epochs = int(get(config, f"training.phases.{name}.epochs", default))
+        if epochs < 1:
+            raise ConfigError(
+                f"training.phases.{name}.epochs must be a positive integer."
+            )
+
+    phase_scale_keys = (
+        "training.phases.encoder_pretrain.encoder_lr_scale",
+        "training.phases.decoder_handoff.decoder_lr_scale",
+        "training.phases.decoder_handoff.auxiliary_start",
+        "training.phases.decoder_handoff.auxiliary_end",
+        "training.phases.joint.encoder_lr_scale",
+        "training.phases.joint.decoder_lr_scale",
+        "training.phases.joint.encoder_loss_scale",
+        "training.phases.joint.auxiliary_scale",
+        "training.phases.localization.encoder_lr_scale",
+        "training.phases.localization.decoder_lr_scale",
+        "training.phases.localization.encoder_loss_scale",
+        "training.phases.localization.decoder_token_scale",
+        "training.phases.localization.decoder_l1_scale",
+        "training.phases.localization.decoder_gsiou_scale",
+        "training.phases.localization.auxiliary_scale",
+    )
+    for key in phase_scale_keys:
+        value = get(config, key)
+        if value is not None and float(value) < 0:
+            raise ConfigError(f"{key} must be non-negative.")
+
+    seed_topk = get(config, "training.metrics.seed_topk", [100, 200, 300])
+    if (
+        not isinstance(seed_topk, list)
+        or not seed_topk
+        or any(int(value) < 1 for value in seed_topk)
+    ):
+        raise ConfigError("training.metrics.seed_topk must be a non-empty list of positive integers.")
+    iou_threshold = float(get(config, "training.metrics.iou_threshold", 0.5))
+    if not 0 < iou_threshold <= 1:
+        raise ConfigError("training.metrics.iou_threshold must be in (0, 1].")
 
     backend = str(get(config, "model.deformable_backend", "mmcv")).casefold()
     if backend != "mmcv":
         raise ConfigError(
-            "Only the official MMCV MultiScaleDeformableAttention backend is allowed."
+            "MMCV is required for official multi-scale deformable value aggregation."
         )

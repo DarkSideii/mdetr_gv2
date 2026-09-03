@@ -1,7 +1,11 @@
 from .official_ms_deform_attn import OfficialMultiScaleDeformableAttention
-from .deformable_query_self_attention import OfficialDeformableQuerySelfAttention
+from .rope_ms_deform_attn import (
+    AxialRoPE2D,
+    RoPEKeyAwareMultiScaleDeformableAttention,
+)
 
 __all__ = [
     "OfficialMultiScaleDeformableAttention",
-    "OfficialDeformableQuerySelfAttention",
+    "RoPEKeyAwareMultiScaleDeformableAttention",
+    "AxialRoPE2D",
 ]

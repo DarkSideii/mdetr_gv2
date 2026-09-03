@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mdetr-gv2"
-version = "0.1.0"
-description = "Starter implementation of MDETR-Gv2 for DOTA-v1.5 and FAIR1M phrase grounding."
+version = "0.2.0"
+description = "Open-vocabulary MDETR-Gv2 for DOTA-v1.5 and FAIR1M phrase grounding."
 requires-python = ">=3.10"
 dependencies = [
   "torch>=2.2",
@@ -26,11 +26,12 @@ dev = ["pytest>=8.0", "ruff>=0.6"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["mdetr_gv2*"]
+include = ["src*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+pythonpath = ["."]
 
 [tool.ruff]
 line-length = 100

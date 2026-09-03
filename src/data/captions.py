@@ -116,9 +116,13 @@ def phrase_pattern(canonical_phrase: str) -> re.Pattern[str]:
     return re.compile(r"(?<!\w)" + separator.join(pieces) + r"(?!\w)", re.IGNORECASE)
 
 
+def find_phrase_spans(caption: str, canonical_phrase: str) -> list[tuple[int, int]]:
+    return [match.span() for match in phrase_pattern(canonical_phrase).finditer(caption)]
+
+
 def find_phrase_span(caption: str, canonical_phrase: str) -> tuple[int, int] | None:
-    match = phrase_pattern(canonical_phrase).search(caption)
-    return None if match is None else match.span()
+    spans = find_phrase_spans(caption, canonical_phrase)
+    return spans[0] if spans else None
 
 
 def find_object_phrase_spans(
