@@ -1,0 +1,114 @@
+project: mdetr-gv2-fair1m
+
+data:
+  dataset_type: fair1m
+  root: /home/halox6000/Desktop/FAIR1M_chips_704
+  image_size: 704
+  strict_caption_phrases: true
+  selected_classes:
+    - dry cargo ship
+    - liquid cargo ship
+    - motorboat
+    - small car
+    - van
+    - dump truck
+    - cargo truck
+    - other vehicle
+    - bus
+  splits:
+    train:
+      directory: train
+      annotation_dir: labels
+      captions: train/fair1m_train_captions.csv
+      caption_policy: random
+    val:
+      directory: val
+      annotation_dir: labels
+      captions: val/fair1m_val_captions.csv
+      caption_policy: first
+  augmentation:
+    horizontal_flip: 0.5
+    vertical_flip: 0.5
+    rotate90: 0.5
+    color_jitter: 0.1
+    blur: 0.05
+    noise_std: 0.01
+
+
+model:
+  deformable_backend: mmcv
+  use_p2: false
+  d_model: 256
+  num_heads: 8
+  num_feature_levels: 3
+  dim_feedforward: 1024
+  dropout: 0.1
+  backbone:
+    name: cspdarknet53
+    pretrained: true
+  text:
+    model_name: openai/clip-vit-base-patch32
+    local_files_only: false
+    frozen: true
+  position:
+    mode: reference_rope
+    rope_base: 10000.0
+    rope_scale: 6.283185307179586
+  encoder:
+    layers: 3
+    num_points: 4
+  decoder:
+    layers: 6
+    self_num_points: 4
+    cross_num_points: 4
+  dynamic_queries:
+    max_queries: 300
+    min_queries: 50
+    score_threshold: 0.05
+    per_token_seed: 1
+
+loss:
+  matcher:
+    token: 1.0
+    l1: 5.0
+    gsiou: 2.0
+  weights:
+    token: 1.0
+    objectness: 1.0
+    l1: 5.0
+    gsiou: 2.0
+  no_object_weight: 0.1
+  encoder_weight: 1.0
+  auxiliary_weight: 1.0
+  gsiou:
+    gamma: -3.0
+    kappa: 16.0
+
+optimizer:
+  lr_backbone: 1.0e-5
+  lr_main: 1.0e-4
+  lr_text_projection: 5.0e-5
+  lr_text_encoder: 1.0e-6
+  lr_heads: 2.0e-4
+  lr_deformable_projections: 5.0e-5
+  weight_decay: 1.0e-4
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+
+scheduler:
+  warmup_fraction: 0.05
+  min_lr_ratio: 0.01
+
+training:
+  device: cuda
+  precision: bf16
+  epochs: 60
+  phase1_epochs: 8
+  batch_size: 2
+  accumulation_steps: 16
+  workers: 4
+  gradient_clip_norm: 0.1
+  print_every: 20
+  seed: 42
+
+  output_dir: outputs/gv2_fair1m
