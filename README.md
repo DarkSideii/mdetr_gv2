@@ -1,79 +1,218 @@
-# MDETR-Gv2 starter
+# MDETR-Gv2
 
-This directory adds a new, isolated Gv2 implementation to the existing
-`DarkSideii/mdetr_g` repository. The upstream MDETR-G code is left intact for
-matched baseline experiments.
+MDETR-Gv2 is the follow-up to **MDETR-G (Modulated Detection Transformer–Geospatial)**, a phrase-grounding detector developed for remote-sensing imagery and presented at IEEE IGARSS 2026. MDETR-G takes an aerial image and a natural-language caption and localizes the objects described by phrases in that caption.
 
-## Implemented design
+Gv2 keeps the same end-to-end phrase-grounded horizontal bounding-box objective, but redesigns the visual backbone, image-text fusion, encoder supervision, positional encoding, and decoder query construction. The goals are better localization, lower memory use, and faster inference than MDETR-G while preserving direct phrase-to-object grounding.
 
-- 704 x 704 HBB inputs.
-- Separate DOTA-v1.5 and FAIR1M configurations; datasets are never mixed.
-- CSPDarknet P3/P4/P5 backbone. P2 is rejected by configuration validation.
-- CLIP text tower frozen by default; it can be explicitly unfrozen with its own learning rate.
-- RepVL-PAN-inspired text-guided P3/P4/P5 fusion.
-- Three-layer multimodal encoder with official MMCV multi-scale deformable
-  self-attention and encoder soft-token supervision.
-- Dynamic decoder queries selected from encoder candidates.
-- Six decoder layers with official MMCV deformable cross-attention and an
-  official-MMCV-based sparse-grid deformable query self-attention adapter.
-- L1 plus GSIoU localization loss.
-- Reference-point 2D RoPE with a DETR/MDETR 2D sine fallback.
+## Datasets and preprocessing
 
-The data preparation, chipping, overlay, caption-cleaning, and audit scripts are
-not duplicated here.
+DOTA-v1.5 and FAIR1M are trained as **separate model variants**. Their samples and class ontologies are never mixed.
 
-## Installation
+### Selected classes
 
-MMCV must match the installed PyTorch and CUDA build:
+**DOTA-v1.5**
 
-```bash
-cd gv2
-python -m pip install -U pip openmim
-mim install "mmcv>=2.1,<3"
-python -m pip install -e .
+```text
+plane, ship, small-vehicle, large-vehicle, storage-tank, helicopter
 ```
 
-The code intentionally has no local deformable-attention fallback. If the MMCV
-CUDA extension cannot load, installation must be corrected rather than silently
-switching operators.
+**FAIR1M**
 
-## Verify data paths
+```text
+dry-cargo-ship, liquid-cargo-ship, motorboat, small-car, van,
+dump-truck, cargo-truck, other-vehicle, bus
+```
 
-The supplied configurations already contain the current roots:
+### Chips, labels, and captions
+
+The source images were divided into **704 × 704 chips** with **25% overlap**, giving a 528-pixel stride. Source polygons were clipped to each chip and converted to validated chip-local **horizontal bounding boxes (HBBs)**:
+
+```text
+x1 y1 x2 y1 x2 y2 x1 y2 class difficulty
+```
+The final DOTA and FAIR1M annotations were audited to confirm that all retained boxes are HBBs.
+
+For caption generation, an overlay was created for every chip by drawing the HBBs and class names on the image. The overlay and the object classes present in the chip were sent to **Gemma 4**, which generated five semantically related captions per image.
+
+Annotation labels are normalized in the data loader before class lookup and CLIP span construction. DOTA and FAIR1M retain separate class-to-ID tables.
+
+Expected dataset layout:
+
+```text
+DOTA_ROOT/
+├── train/
+│   ├── images/
+│   ├── annotations/
+│   └── dotav1.5_train_captions.csv
+└── val/
+    ├── images/
+    ├── annotations/
+    └── dotav1.5_val_captions.csv
+
+FAIR1M_ROOT/
+├── train/
+│   ├── images/
+│   ├── labels/
+│   └── fair1m_train_captions.csv
+└── val/
+    ├── images/
+    ├── labels/
+    └── fair1m_val_captions.csv
+```
+
+The supplied YAML files currently point to:
 
 ```text
 /home/halox6000/Desktop/dotav15_chips_704
 /home/halox6000/Desktop/FAIR1M_chips_704
 ```
 
-Expected files:
+## Architecture
+
+The model processes an image chip and one caption:
+
+1. **CSPDarknet backbone** extracts P3, P4, and P5 visual features at strides 8, 16, and 32.
+2. A **CLIP text encoder** produces token-level caption features. CLIP is frozen by default, with a trainable projection into the detector dimension; optional CLIP fine-tuning is supported with a separate learning rate.
+3. A **RepVL-PAN-inspired fusion path** performs top-down and bottom-up feature exchange while injecting caption information into the P3–P5 visual pyramid.
+4. The default **three-layer encoder** uses official MMCV multi-scale deformable self-attention. It predicts phrase-token scores, objectness, and coarse HBB candidate seeds, so phrase alignment is learned before decoding.
+5. High-scoring encoder candidates become **dynamic decoder queries**. There is no fixed learned query set in the encoder.
+6. The default **six-layer decoder** uses official MMCV deformable query self-attention and deformable cross-attention over the fused encoder memory. Each layer iteratively refines normalized `cxcywh` boxes.
+7. The final output is a set of caption-grounded HBB predictions.
+
+
+### Deformable attention and position encoding
+
+All deformable-attention paths use:
+
+```python
+mmcv.ops.MultiScaleDeformableAttention
+```
+
+The repository does not include a local replacement kernel. MMCV therefore must be installed for the active PyTorch and CUDA versions.
+
+The default positional mode is **reference-point 2D RoPE**, which conditions deformable queries using their normalized spatial reference coordinates. The official MMCV operator still performs the deformable sampling and aggregation. A standard DETR/MDETR **2D sine-cosine** mode is retained as a controlled fallback and ablation.
+
+```yaml
+model:
+  position:
+    mode: reference_rope   # or sine_2d
+```
+
+## Matching and losses
+
+Predictions are assigned to targets with Hungarian matching using:
 
 ```text
-DOTA/train/images
-DOTA/train/annotations
-DOTA/train/dotav1.5_train_captions.csv
-DOTA/val/images
-DOTA/val/annotations
-DOTA/val/dotav1.5_val_captions.csv
-
-FAIR1M/train/images
-FAIR1M/train/labels
-FAIR1M/train/fair1m_train_captions.csv
-FAIR1M/val/images
-FAIR1M/val/labels
-FAIR1M/val/fair1m_val_captions.csv
+1.0 × phrase-token cost
+5.0 × L1 box cost
+2.0 × GSIoU cost
 ```
 
-## Run tests
+The default `1.0 / 5.0 / 2.0` matcher weights are provisional starting values adapted from the DETR-family balance between classification, L1, and IoU costs. MDETR-Gv2 replaces classification cost with phrase-token cost and GIoU with GSIoU. These values are configurable in YAML. Matcher weights control prediction-to-target assignment and are separate from the final training-loss weights.
+
+Training uses:
+
+- encoder soft-token cross-entropy for phrase alignment;
+- encoder objectness loss using focal loss or weighted BCE;
+- encoder coarse-box L1 and GSIoU losses;
+- decoder auxiliary L1 and GSIoU losses at each refinement layer.
+
+L1 regression uses normalized `cxcywh`; the scale term in GSIoU uses absolute chip-pixel box dimensions.
+
+## Configuration
+
+Training and evaluation are controlled by dataset-specific YAML files:
+
+```text
+configs/gv2_dota.yaml
+configs/gv2_fair1m.yaml
+```
+
+The YAML files define:
+
+- dataset roots, annotation folders, caption CSVs, and classes;
+- encoder/decoder depth and deformable sample points;
+- positional encoding and dynamic-query settings;
+- loss and Hungarian-matching weights;
+- optimizer parameter groups and learning rates;
+- scheduler, epochs, precision, batch size, accumulation, and output paths.
+
+Any YAML value can be changed from the command line:
 
 ```bash
-pytest
+python train.py \
+  --config configs/gv2_fair1m.yaml \
+  --set training.batch_size=1 \
+  --set training.accumulation_steps=32
 ```
 
-Tests that require the compiled MMCV operator or a downloaded CLIP checkpoint
-skip automatically when those dependencies are unavailable.
+Common architecture controls also have direct arguments:
 
-## Train
+```bash
+python train.py \
+  --config configs/gv2_fair1m.yaml \
+  --encoder-layers 3 \
+  --decoder-layers 6 \
+  --encoder-points 4 \
+  --decoder-self-points 4 \
+  --decoder-cross-points 4 \
+  --position-mode reference_rope
+```
+
+CLIP remains frozen unless explicitly enabled:
+
+```bash
+python train.py \
+  --config configs/gv2_fair1m.yaml \
+  --train-text-encoder \
+  --lr-text-encoder 1e-6
+```
+
+## Installation
+
+Install a PyTorch build compatible with the machine's CUDA version, then install the compiled MMCV package and project dependencies:
+
+```bash
+cd mdetr_gv2
+
+python -m pip install -U pip openmim
+mim install "mmcv>=2.1,<3"
+
+python -m pip install -r requirements.txt
+python -m pip install -e . --no-deps
+```
+
+Verify the official deformable operator:
+
+```bash
+python - <<'PY'
+from mmcv.ops import MultiScaleDeformableAttention
+print("MMCV MultiScaleDeformableAttention is available.")
+PY
+```
+
+## Required files
+
+Training requires:
+
+- the repository source and selected YAML configuration;
+- the corresponding train and validation image directories;
+- matching HBB annotation files;
+- the caption CSVs;
+- an available CLIP checkpoint;
+- a working PyTorch/CUDA/MMCV environment.
+
+Evaluation requires the same configuration and validation data plus a trained checkpoint.
+
+## Tests
+
+```bash
+pytest -q
+```
+
+Tests that require unavailable external weights or compiled CUDA operators may be skipped, but the real training environment should pass an MMCV forward/backward smoke test before a full run.
+
+## Training
 
 FAIR1M:
 
@@ -87,16 +226,19 @@ DOTA-v1.5:
 python train.py --config configs/gv2_dota.yaml
 ```
 
-Override a setting without editing YAML:
+The two commands train independent model variants.
 
-```bash
-python train.py \
-  --config configs/gv2_fair1m.yaml \
-  --set training.batch_size=1 \
-  --set training.accumulation_steps=32
-```
+### Training phases
 
-## Evaluate
+Training uses three phases and is run independently for DOTA-v1.5 and FAIR1M:
+
+1. **Encoder alignment warmup:** stabilize text-guided fusion, encoder phrase alignment, objectness, and coarse HBB seeds while gradually increasing the decoder auxiliary-loss weight.
+2. **Joint training:** train the fusion path, encoder, dynamic-query selection, and decoder together. Cleaned captions permit flips and 90-degree rotations without invalidating the text.
+3. **Localization fine-tuning:** continue training at the low end of the cosine learning-rate schedule to improve final localization. The GSIoU weight may be increased only after a stable baseline is available.
+
+CLIP follows the freeze setting in the YAML configuration and remains frozen by default.
+
+## Evaluation
 
 ```bash
 python evaluate.py \
@@ -104,70 +246,5 @@ python evaluate.py \
   --checkpoint outputs/gv2_fair1m/checkpoint_best.pt
 ```
 
-## Position modes
+Evaluation reports COCO-style HBB metrics, including AP, AP50, AP75, AP for small/medium/large objects, and per-class AP. Encoder seed recall can also be monitored to determine whether dynamic-query selection is limiting decoder performance.
 
-The architecture configuration defaults to:
-
-```yaml
-model:
-  position:
-    mode: reference_rope
-```
-
-Use the controlled fallback with:
-
-```bash
-python train.py \
-  --config configs/gv2_fair1m.yaml \
-  --set model.position.mode=sine_2d
-```
-
-Read `docs/DEFORMABLE_POSITION_DECISION.md` before interpreting this ablation.
-
-## Current scope
-
-This is a serious starter implementation, not a claim that the redesign has
-already converged. First run the unit tests, a one-batch forward/backward smoke
-test, and a small data subset before launching the full 60-epoch schedule.
-
-## Direct architecture arguments
-
-The most common architecture ablations can be changed from the CLI without
-editing YAML:
-
-```bash
-python train.py \
-  --config configs/gv2_fair1m.yaml \
-  --encoder-layers 4 \
-  --decoder-layers 5 \
-  --encoder-points 6 \
-  --decoder-self-points 4 \
-  --decoder-cross-points 8 \
-  --position-mode sine_2d
-```
-
-The same architecture flags are available in `evaluate.py`.
-
-The generic `--set KEY=VALUE` interface remains available for every YAML key.
-
-## Optional CLIP fine-tuning
-
-CLIP remains frozen by default. To fine-tune the text tower:
-
-```bash
-python train.py \
-  --config configs/gv2_fair1m.yaml \
-  --train-text-encoder \
-  --lr-text-encoder 1e-6
-```
-
-The CLIP tower and the external CLIP projection use separate optimizer learning
-rates:
-
-```yaml
-optimizer:
-  lr_text_encoder: 1.0e-6
-  lr_text_projection: 5.0e-5
-```
-
-Use `--freeze-text-encoder` to explicitly force the default frozen behavior.
