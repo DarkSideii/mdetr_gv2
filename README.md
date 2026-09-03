@@ -236,8 +236,6 @@ Training uses three phases and is run independently for DOTA-v1.5 and FAIR1M:
 2. **Joint training:** train the fusion path, encoder, dynamic-query selection, and decoder together. Cleaned captions permit flips and 90-degree rotations without invalidating the text.
 3. **Localization fine-tuning:** continue training at the low end of the cosine learning-rate schedule to improve final localization. The GSIoU weight may be increased only after a stable baseline is available.
 
-CLIP follows the freeze setting in the YAML configuration and remains frozen by default.
-
 ## Evaluation
 
 ```bash
