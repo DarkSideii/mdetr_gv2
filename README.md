@@ -2,8 +2,6 @@
 
 MDETR-Gv2 is the follow-up to **MDETR-G (Modulated Detection Transformer–Geospatial)**. It keeps end-to-end open-vocabulary phrase grounding: the detector receives only an image and a natural-language caption, predicts which caption tokens describe each object, and localizes those objects with horizontal bounding boxes.
 
-DOTA-v1.5 and FAIR1M are trained as separate model variants. Dataset ontologies are used by the data loader for annotation filtering and by the evaluator for fixed-category metrics; they are **not architectural inputs to the detector**.
-
 ## Data
 
 The source imagery was chipped to **704 × 704** with **25% overlap** (528-pixel stride). Accepted source polygons were clipped to each chip and converted to chip-local HBB annotations:
@@ -12,8 +10,7 @@ The source imagery was chipped to **704 × 704** with **25% overlap** (528-pixel
 x1 y1 x2 y1 x2 y2 x1 y2 class difficulty
 ```
 
-Class-labeled HBB overlays and the classes present in each chip were sent to **Gemma 4** to generate five captions per chip. Captions were cleaned to remove orientation-dependent wording before geometric augmentation. The final DOTA and FAIR1M labels were audited as HBB-only.
-
+Class-labeled HBB overlays and the classes present in each chip were sent to **Gemma 4** to generate five captions per chip.
 Expected data:
 
 ```text
@@ -96,7 +93,7 @@ In `reference_rope` mode, the custom attention path preserves the corrected desi
 - attention weights use the RoPE Q·K score plus the learned deformable bias;
 - MMCV performs the weighted deformable value aggregation.
 
-The standard `sine_2d` fallback uses the official MMCV `MultiScaleDeformableAttention` module directly. There is no local replacement for the MMCV value-aggregation operator.
+The standard `sine_2d` fallback uses the official MMCV `MultiScaleDeformableAttention` module directly.
 
 ## Matching and losses
 
@@ -108,29 +105,29 @@ Dense encoder matching happens before dynamic top-k selection and uses grounding
 2.0 × GSIoU cost
 ```
 
-These are provisional DETR-family starting weights. They are configurable and are not assumed to be optimal for Gv2. Objectness is intentionally excluded from Hungarian matching.
+These are provisional DETR-family starting weights. Objectness is intentionally excluded from Hungarian matching. Matching determines which dense encoder candidate corresponds to each GT object using predicted grounding and box geometry. After matching, matched candidates receive objectness target 1 and unmatched valid candidates receive target 0.
 
 After dense matching:
 
 ```text
-matched candidates        → objectness target 1
+matched candidates         → objectness target 1
 unmatched valid candidates → objectness target 0
 ```
 
 The base loss weights deliberately prioritize encoder grounding during its standalone phase:
 
 ```text
-encoder final token/span       2.0
-encoder intermediate spans     1.0 total across all earlier layers
-encoder objectness             1.0
-encoder coarse-box L1          2.5
-encoder coarse-box GSIoU       1.0
-decoder token/span             1.0
-decoder L1                     5.0
-decoder GSIoU                  2.0
+encoder final token/span                2.0
+encoder intermediate token/span losses  1.0 total across all earlier layers
+encoder objectness                      1.0
+encoder coarse-box L1                   2.5
+encoder coarse-box GSIoU                1.0
+decoder token/span                      1.0
+decoder L1                              5.0
+decoder GSIoU                           2.0
 ```
 
-The encoder still receives coarse-box losses because its boxes initialize the dynamic decoder queries, but those localization weights are reduced so phrase-location learning remains the Phase 1 priority. L1 uses normalized `cxcywh`; GSIoU uses absolute 704-pixel box dimensions.
+The intermediate encoder token/span weight is a fixed total budget divided across all encoder layers before the final layer. The encoder still receives coarse-box losses because its boxes initialize the dynamic decoder queries, but those localization weights are reduced so phrase-location learning remains the Phase 1 priority. L1 uses normalized `cxcywh`; GSIoU uses absolute 704-pixel box dimensions.
 
 ## Configuration
 
@@ -267,4 +264,3 @@ decoder recall in Phase 2, COCO AP in Phase 3, and COCO AP75 in Phase 4.
 pytest -q
 ```
 
-Before a full run, verify a real CUDA forward/backward pass through the MMCV operator on a small data subset.
