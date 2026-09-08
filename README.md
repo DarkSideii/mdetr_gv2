@@ -10,7 +10,8 @@ The source imagery was chipped to **704 × 704** with **25% overlap** (528-pixel
 x1 y1 x2 y1 x2 y2 x1 y2 class difficulty
 ```
 
-Class-labeled HBB overlays and the classes present in each chip were sent to **Gemma 4** to generate five captions per chip.
+Class-labeled HBB overlays and the object classes present in each chip were sent to Gemma 4 to generate five captions per chip. The captions were then cleaned to remove directional and annotation-related wording while preserving the required object phrases.
+
 Expected data:
 
 ```text
