@@ -29,6 +29,13 @@ FAIR1M_ROOT/val/images
 FAIR1M_ROOT/val/labels
 FAIR1M_ROOT/val/fair1m_val_captions.csv
 ```
+Training uses a fixed group-aware holdout created from the physical `train/`
+directory: approximately 90% is used for optimization and 10% for validation
+and checkpoint selection. Chips originating from the same source image are kept
+on the same side of the split to reduce overlap leakage.
+
+The physical `val/` directory is reserved for final testing and is not used for
+training-time validation.
 
 ## Architecture
 
@@ -132,12 +139,20 @@ The intermediate encoder token/span weight is a fixed total budget divided acros
 
 ## Configuration
 
-Dataset paths, model depth, deformable sample points, position mode, dynamic-query settings, losses, learning rates, and training options are controlled by:
+The repository provides generic YAML configuration templates.
 
 ```text
-configs/gv2_dota.yaml
-configs/gv2_fair1m.yaml
+configs/generic_dota.yaml
+configs/generic_fair1m.yaml
 ```
+Create local training configurations from the templates that indicate dataset paths, model depth, deformable sample points, position mode, dynamic-query settings, losses, learning rates, and training options. 
+
+```bash
+cp configs/generic_dota.yaml configs/gv2_dota.yaml
+cp configs/generic_fair1m.yaml configs/gv2_fair1m.yaml
+```
+Then edit the data.root path in each local file for the dataset location on the current machine. The local gv2_dota.yaml and gv2_fair1m.yaml files are ignored by Git so machine-specific paths and experimental changes are not committed.
+
 
 Common overrides:
 
@@ -361,7 +376,8 @@ Standalone evaluation remains:
 ```bash
 python evaluate.py \
   --config configs/gv2_fair1m.yaml \
-  --checkpoint outputs/gv2_fair1m/joint/checkpoint_best.pt
+  --checkpoint outputs/gv2_fair1m/localization/checkpoint_best.pt \
+  --split test
 ```
 
 The detector forward path requires only images and captions. Dataset-specific
@@ -369,7 +385,7 @@ category conversion remains outside the detector in evaluation/postprocessing.
 
 ## Phase metrics
 
-Each phase prints the training loss, validation loss, and only the metrics most
+Each phase prints the training loss, internal-holdout validation loss, and only the metrics most
 useful for that phase.
 
 **Phase 1 — encoder pretraining** reports:
