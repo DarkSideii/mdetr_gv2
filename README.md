@@ -176,22 +176,163 @@ python train.py \
 
 ## Installation
 
+These commands target the DGX Spark setup used here: Ubuntu 24.04, Python 3.12,
+NVIDIA GB10, CUDA 13.0, PyTorch 2.14.0, and torchvision 0.29.0. Install the CUDA
+PyTorch build before compiling MMCV. Project dependencies and optional test/build
+tools are defined in `pyproject.toml`.
+
+### 1. System packages and Python environment
+
 ```bash
-python -m pip install -U pip openmim
-mim install "mmcv>=2.1,<3"
-python -m pip install -r requirements.txt
-python -m pip install -e . --no-deps
+sudo apt update
+sudo apt install -y python3.12-dev python3.12-venv build-essential git
+
+cd ~/mdetr_gv2
+# Create the environment only when it does not already exist.
+if [ ! -d "$HOME/mdetrgv2-env" ]; then
+  python3.12 -m venv "$HOME/mdetrgv2-env"
+fi
+source ~/mdetrgv2-env/bin/activate
+python -m pip install --upgrade pip
 ```
 
-Verify MMCV:
+`python3.12-dev` provides `Python.h`, which is needed to compile the extension.
+The CUDA 13.0 development toolkit must also be installed; `nvcc --version`
+should report CUDA 13.0.
+
+### 2. PyTorch and project dependencies
+
+Install the CUDA build before the project. Skip the PyTorch command when these
+exact CUDA builds are already installed and the GPU tensor check has passed.
 
 ```bash
+python -m pip install \
+  'torch==2.14.0+cu130' \
+  'torchvision==0.29.0+cu130' \
+  --index-url https://download.pytorch.org/whl/cu130
+
+python -m pip install -e '.[dev,build]'
+```
+
+The `dev` extra installs the test tools, including pytest. The `build` extra
+installs setuptools, wheel, Ninja, and psutil for compiling MMCV. It keeps
+setuptools in `>=77.0.3,<82` because this MMCV build uses `pkg_resources`.
+
+### 3. Build MMCV
+
+Run from the repository root. Keep an existing `mmcv/` checkout and its build
+patches; clone it only when the directory is absent.
+
+```bash
+cd ~/mdetr_gv2
+if [ ! -d mmcv ]; then
+  git clone --depth 1 https://github.com/open-mmlab/mmcv.git mmcv
+fi
+
+# PyTorch 2.14 requires C++20 for this extension build.
+# Repeating this substitution is safe when it has already been applied.
+sed -i 's/-std=c++17/-std=c++20/g' mmcv/setup.py
+
+export CUDA_HOME=/usr/local/cuda
+export PATH="$CUDA_HOME/bin:$PATH"
+export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export FORCE_CUDA=1
+export MMCV_WITH_OPS=1
+export TORCH_CUDA_ARCH_LIST="12.1"
+export MAX_JOBS=8
+
+python -m pip uninstall -y mmcv mmcv-lite
+set -o pipefail
+python -m pip install -v ./mmcv --no-build-isolation \
+  2>&1 | tee mmcv_build.log
+```
+
+Rebuild and reinstall MMCV whenever the installed PyTorch or CUDA build changes.
+
+The C++20 setting follows the [PyTorch 2.14 build requirements](https://pytorch.org/blog/pytorch-2-14-release-blog/).
+Compiler prerequisites are described in the [MMCV build guide](https://mmcv.readthedocs.io/en/latest/get_started/build.html).
+
+### 4. Verify the installation
+
+This verifies the MMCV imports and runs a small FP32 CUDA forward/backward pass through the deformable-attention module.
+
+```bash
+cd ~/mdetr_gv2
+
 python - <<'PY'
-from mmcv.ops import MultiScaleDeformableAttention
-print("MMCV MultiScaleDeformableAttention is available.")
-PY
-```
+from importlib.metadata import version
 
+import torch
+import mmcv
+import mmcv._ext
+
+from mmcv.ops import MultiScaleDeformableAttention
+
+assert torch.cuda.is_available(), "PyTorch cannot access the GPU."
+
+print("PyTorch:", torch.__version__)
+print("CUDA:", torch.version.cuda)
+print("GPU:", torch.cuda.get_device_name(0))
+print("Capability:", torch.cuda.get_device_capability(0))
+print("MMCV:", version("mmcv"))
+print("MMCV compiled extension: OK")
+
+attention = MultiScaleDeformableAttention(
+    embed_dims=32,
+    num_heads=4,
+    num_levels=2,
+    num_points=4,
+    batch_first=True,
+    dropout=0.0,
+).cuda()
+
+query = torch.randn(
+    1, 3, 32,
+    device="cuda",
+    requires_grad=True,
+)
+
+value = torch.randn(
+    1, 20, 32,
+    device="cuda",
+    requires_grad=True,
+)
+
+output = attention(
+    query=query,
+    value=value,
+    reference_points=torch.rand(
+        1, 3, 2, 2,
+        device="cuda",
+    ),
+    spatial_shapes=torch.tensor(
+        [[4, 4], [2, 2]],
+        dtype=torch.long,
+        device="cuda",
+    ),
+    level_start_index=torch.tensor(
+        [0, 16],
+        dtype=torch.long,
+        device="cuda",
+    ),
+)
+
+assert torch.isfinite(output).all()
+
+output.square().mean().backward()
+torch.cuda.synchronize()
+
+assert query.grad is not None
+assert value.grad is not None
+assert torch.isfinite(query.grad).all()
+assert torch.isfinite(value.grad).all()
+
+print("Output shape:", tuple(output.shape))
+print("MMCV CUDA forward/backward: OK")
+PY
+
+python -m pytest -q
+```
 ## Train and evaluate
 
 Each phase is run separately and uses its own epoch count, optimizer/scheduler
@@ -262,6 +403,5 @@ decoder recall in Phase 2, COCO AP in Phase 3, and COCO AP75 in Phase 4.
 ## Tests
 
 ```bash
-pytest -q
+python -m pytest -q
 ```
-

@@ -1,19 +1,19 @@
-project: mdetr-gv2-dota
+project: mdetr-gv2-fair1m
 data:
-  dataset_type: dota
-  root: /home/halox6000/Desktop/dotav15_chips_704
+  dataset_type: fair1m
+  root: /path/to/FAIR1M_chips_704
   image_size: 704
   strict_caption_phrases: true
   splits:
     train:
       directory: train
-      annotation_dir: annotations
-      captions: train/dotav1.5_train_captions.csv
+      annotation_dir: labels
+      captions: train/fair1m_train_captions.csv
       caption_policy: random
     val:
       directory: val
-      annotation_dir: annotations
-      captions: val/dotav1.5_val_captions.csv
+      annotation_dir: labels
+      captions: val/fair1m_val_captions.csv
       caption_policy: first
   augmentation:
     horizontal_flip: 0.5
@@ -22,6 +22,7 @@ data:
     color_jitter: 0.1
     blur: 0.05
     noise_std: 0.01
+
 model:
   deformable_backend: mmcv
   use_p2: false
@@ -54,6 +55,7 @@ model:
     min_queries: 50
     score_threshold: 0.05
     per_token_seed: 1
+
 loss:
   # Provisional DETR-family matcher initialization; tune after a stable baseline.
   matcher:
@@ -101,7 +103,7 @@ training:
   gradient_clip_norm: 0.1
   print_every: 20
   seed: 42
-  output_dir: outputs/gv2_dota
+  output_dir: outputs/gv2_fair1m
   metrics:
     iou_threshold: 0.5
     seed_topk: [100, 200, 300]
