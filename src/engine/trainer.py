@@ -15,6 +15,7 @@ from torch.utils.data import DataLoader
 
 from ..config import get
 from ..data.ontologies import get_ontology
+from ..data.holdout import check_checkpoint_split, training_split_metadata
 from ..data.phrase_token_targets import build_batch_token_targets
 from ..losses.box_ops import box_cxcywh_to_xyxy, box_iou
 from ..losses.criterion import LossScales, SetCriterion
@@ -833,10 +834,12 @@ def _load_model_checkpoint(
     model: nn.Module,
     criterion: SetCriterion,
     checkpoint_path: Path,
+    expected_data_split: dict[str, Any],
 ) -> dict[str, Any]:
     if not checkpoint_path.is_file():
         raise FileNotFoundError(f"Checkpoint does not exist: {checkpoint_path}")
     checkpoint = torch.load(checkpoint_path, map_location="cpu")
+    check_checkpoint_split(checkpoint, expected_data_split)
     model.load_state_dict(checkpoint["model"], strict=True)
     criterion.load_state_dict(checkpoint.get("criterion", {}), strict=False)
     return checkpoint
@@ -855,9 +858,15 @@ def train(
     init_checkpoint: str | Path | None = None,
 ) -> None:
     """Train one phase with its own epochs, scheduler, checkpoints, and metrics."""
+    data_split = training_split_metadata(train_loader.dataset, val_loader.dataset)
     phase = build_training_phase(config, phase_name)
     output_root = Path(output_dir).expanduser().resolve()
     phase_output = output_root / phase.name
+    if not resume and (phase_output / "checkpoint_last.pt").exists():
+        raise ValueError(
+            f"{phase_output} already contains a run. Use --resume with a compatible "
+            "holdout checkpoint, or use a NEW --output-dir to restart Phase 1."
+        )
     phase_output.mkdir(parents=True, exist_ok=True)
 
     if resume and init_checkpoint:
@@ -878,7 +887,7 @@ def train(
     resume_checkpoint: dict[str, Any] | None = None
     if resume:
         resume_path = Path(resume).expanduser().resolve()
-        resume_checkpoint = _load_model_checkpoint(model, criterion, resume_path)
+        resume_checkpoint = _load_model_checkpoint(model, criterion, resume_path, data_split)
         checkpoint_phase = str(resume_checkpoint.get("phase", ""))
         if checkpoint_phase and checkpoint_phase != phase.name:
             raise ValueError(
@@ -897,7 +906,7 @@ def train(
             if previous is not None:
                 resolved_init = output_root / previous / "checkpoint_best.pt"
         if resolved_init is not None:
-            _load_model_checkpoint(model, criterion, resolved_init)
+            _load_model_checkpoint(model, criterion, resolved_init, data_split)
             initialization_source = str(resolved_init)
 
     model.train()
@@ -1065,6 +1074,7 @@ def train(
             best_value = primary_value
 
         checkpoint = {
+            "data_split": data_split,
             "phase": phase.name,
             "phase_epoch": epoch,
             "phase_epochs": phase.epochs,

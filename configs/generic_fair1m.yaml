@@ -10,7 +10,7 @@ data:
       annotation_dir: labels
       captions: train/fair1m_train_captions.csv
       caption_policy: random
-    val:
+    test:
       directory: val
       annotation_dir: labels
       captions: val/fair1m_val_captions.csv
@@ -22,7 +22,9 @@ data:
     color_jitter: 0.1
     blur: 0.05
     noise_std: 0.01
-
+  holdout:
+    fraction: 0.1
+    seed: 42
 model:
   deformable_backend: mmcv
   use_p2: false
@@ -55,15 +57,12 @@ model:
     min_queries: 50
     score_threshold: 0.05
     per_token_seed: 1
-
 loss:
-  # Provisional DETR-family matcher initialization; tune after a stable baseline.
   matcher:
     token: 1.0
     l1: 5.0
     gsiou: 2.0
   weights:
-    # Phase 1 prioritizes phrase grounding while still learning usable coarse seeds.
     encoder_token: 2.0
     encoder_intermediate_token_total: 1.0
     encoder_objectness: 1.0
@@ -78,22 +77,21 @@ loss:
   gsiou:
     gamma: -3.0
     kappa: 16.0
-
 optimizer:
-  lr_backbone: 1.0e-5
-  lr_main: 1.0e-4
-  lr_text_projection: 5.0e-5
-  lr_text_encoder: 1.0e-6
-  lr_heads: 2.0e-4
-  lr_deformable_projections: 5.0e-5
-  weight_decay: 1.0e-4
-  betas: [0.9, 0.999]
-  eps: 1.0e-8
-
+  lr_backbone: 1.0e-05
+  lr_main: 0.0001
+  lr_text_projection: 5.0e-05
+  lr_text_encoder: 1.0e-06
+  lr_heads: 0.0002
+  lr_deformable_projections: 5.0e-05
+  weight_decay: 0.0001
+  betas:
+  - 0.9
+  - 0.999
+  eps: 1.0e-08
 scheduler:
   warmup_fraction: 0.05
   min_lr_ratio: 0.01
-
 training:
   device: cuda
   precision: bf16
@@ -106,7 +104,10 @@ training:
   output_dir: outputs/gv2_fair1m
   metrics:
     iou_threshold: 0.5
-    seed_topk: [100, 200, 300]
+    seed_topk:
+    - 100
+    - 200
+    - 300
   phases:
     encoder_pretrain:
       epochs: 10
@@ -125,7 +126,7 @@ training:
       coco_eval: true
     localization:
       epochs: 10
-      encoder_lr_scale: 0.10
+      encoder_lr_scale: 0.1
       decoder_lr_scale: 1.0
       encoder_loss_scale: 0.25
       decoder_token_scale: 0.5

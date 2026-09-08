@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 from typing import Any
+from pathlib import Path
 
 from torch.utils.data import DataLoader
 
 from .config import get
 from .data.collate import collate_grounding_batch
 from .data.dataset import GroundingChipDataset
+from .data.holdout import (
+    assert_test_disjoint, check_checkpoint_split, partition_training_records,
+)
 from .data.transforms import GroundingTransforms
 from .losses import HungarianMatcher, SetCriterion
 from .models import MDETRGv2
@@ -26,54 +30,112 @@ def _make_transforms(config: dict[str, Any], train: bool) -> GroundingTransforms
     )
 
 
-def build_dataset(config: dict[str, Any], split: str) -> GroundingChipDataset:
-    dataset_type = str(get(config, "data.dataset_type"))
-    split_config = get(config, f"data.splits.{split}")
+def _raw_dataset(config: dict[str, Any], *, test: bool = False) -> GroundingChipDataset:
+    # Legacy YAML calls the external test directory "val". Keep the physical
+    # layout unchanged, but never select it for in-training validation.
+    key = "test" if test and get(config, "data.splits.test") is not None else ("val" if test else "train")
+    split_config = get(config, f"data.splits.{key}")
     if not isinstance(split_config, dict):
-        raise ValueError(f"Missing data.splits.{split} configuration.")
+        raise ValueError(f"Missing data.splits.{key} configuration.")
+    directory = str(split_config.get("directory", key))
+    if test:
+        root = Path(get(config, "data.root")).expanduser().resolve()
+        train_dir = root / str(get(config, "data.splits.train.directory", "train"))
+        test_dir = (root / directory).resolve()
+        if test_dir == train_dir.resolve():
+            raise ValueError("Test and original training directories must be different.")
 
     return GroundingChipDataset(
         root=get(config, "data.root"),
-        split=str(split_config.get("directory", split)),
-        dataset_type=dataset_type,
+        split=directory,
+        dataset_type=str(get(config, "data.dataset_type")),
         caption_csv=split_config["captions"],
         image_size=int(get(config, "data.image_size", 704)),
         annotation_dir=split_config.get("annotation_dir"),
-        caption_policy=str(
-            split_config.get("caption_policy", "random" if split == "train" else "first")
-        ),
+        caption_policy="first" if test else str(split_config.get("caption_policy", "random")),
         strict_caption_phrases=bool(get(config, "data.strict_caption_phrases", True)),
-        transforms=_make_transforms(config, train=split == "train"),
+        transforms=_make_transforms(config, train=not test),
+    )
+
+
+def _training_datasets(config: dict[str, Any]) -> tuple[GroundingChipDataset, GroundingChipDataset]:
+    full = _raw_dataset(config)
+    manifest_path = Path(get(config, "training.output_dir", "outputs/run")).expanduser().resolve() / "train_val_split.json"
+    print("Preparing fixed source-grouped train/validation holdout from train/ only...", flush=True)
+    train_indices, val_indices, metadata = partition_training_records(
+        full.records, root=full.root, dataset_type=full.ontology.name,
+        manifest_path=manifest_path,
+        fraction=float(get(config, "data.holdout.fraction", 0.10)),
+        seed=get(config, "data.holdout.seed", 42),
+        source_groups_csv=get(config, "data.holdout.source_groups_csv"),
+    )
+    training = full.subset(
+        train_indices, role="train", transforms=_make_transforms(config, train=True),
+        caption_policy=full.caption_policy, split_metadata=metadata,
+    )
+    validation = full.subset(
+        val_indices, role="val", transforms=_make_transforms(config, train=False),
+        caption_policy="first", split_metadata=metadata,
+    )
+    print(
+        f"Split: train={len(training)} chips/{metadata['train_groups']} groups; "
+        f"validation={len(validation)} chips/{metadata['val_groups']} groups "
+        f"({len(validation) / len(full):.2%} of train/). "
+        "Original val/ is reserved for explicit final testing."
+    )
+    print(f"Fixed split: {manifest_path}")
+    return training, validation
+
+
+def build_dataset(
+    config: dict[str, Any], split: str, *, training_split: dict[str, Any] | None = None,
+) -> GroundingChipDataset:
+    if split in {"train", "val"}:
+        datasets = _training_datasets(config)
+        result = datasets[0 if split == "train" else 1]
+        if training_split is not None:
+            check_checkpoint_split({"data_split": training_split}, result.split_metadata)
+        return result
+    if split != "test":
+        raise ValueError("split must be train, val (internal holdout), or test (original val/).")
+    if training_split is None:
+        raise ValueError("Final testing requires the checkpoint's data_split metadata for overlap checks.")
+    result = _raw_dataset(config, test=True)
+    assert_test_disjoint(
+        result.records, root=result.root, dataset_type=result.ontology.name,
+        training_split=training_split,
+        source_groups_csv=get(config, "data.holdout.source_groups_csv"),
+    )
+    result.role = "test"
+    result.split_metadata = training_split
+    print(f"Final test: {len(result)} chips from {result.image_dir}; no training performed.")
+    return result
+
+
+def _loader(config: dict[str, Any], dataset: GroundingChipDataset, *, train: bool) -> DataLoader:
+    workers = int(get(config, "training.workers", 4))
+    batch_size = int(get(config, "training.batch_size", 2))
+    if train and len(dataset) < batch_size:
+        raise ValueError(f"Training subset has {len(dataset)} chips, less than batch_size={batch_size}.")
+    return DataLoader(
+        dataset, batch_size=batch_size, shuffle=train, num_workers=workers,
+        pin_memory=True, drop_last=train, persistent_workers=workers > 0,
+        collate_fn=collate_grounding_batch,
     )
 
 
 def build_dataloaders(config: dict[str, Any]) -> tuple[DataLoader, DataLoader]:
-    train_dataset = build_dataset(config, "train")
-    val_dataset = build_dataset(config, "val")
-    workers = int(get(config, "training.workers", 4))
-    batch_size = int(get(config, "training.batch_size", 2))
+    training, validation = _training_datasets(config)
+    return _loader(config, training, train=True), _loader(config, validation, train=False)
 
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=workers,
-        pin_memory=True,
-        drop_last=True,
-        persistent_workers=workers > 0,
-        collate_fn=collate_grounding_batch,
-    )
-    val_loader = DataLoader(
-        val_dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=workers,
-        pin_memory=True,
-        drop_last=False,
-        persistent_workers=workers > 0,
-        collate_fn=collate_grounding_batch,
-    )
-    return train_loader, val_loader
+
+def build_evaluation_loader(
+    config: dict[str, Any], *, split: str = "val", training_split: dict[str, Any] | None = None,
+) -> DataLoader:
+    if split not in {"val", "test"}:
+        raise ValueError("Evaluation split must be val or test.")
+    dataset = build_dataset(config, split, training_split=training_split)
+    return _loader(config, dataset, train=False)
 
 
 def build_model(config: dict[str, Any]) -> MDETRGv2:

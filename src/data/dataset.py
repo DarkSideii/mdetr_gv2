@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -53,7 +54,9 @@ class GroundingChipDataset(Dataset):
         self.caption_policy = caption_policy
         self.strict_caption_phrases = strict_caption_phrases
         self.transforms = transforms or GroundingTransforms(image_size=image_size, train=False)
-        self.epoch = 0
+        self._epoch = torch.zeros((), dtype=torch.int64).share_memory_()
+        self.role = split
+        self.split_metadata: dict[str, Any] | None = None
 
         split_root = self.root / split
         self.image_dir = split_root / "images"
@@ -71,7 +74,10 @@ class GroundingChipDataset(Dataset):
         image_index: dict[str, Path] = {}
         for extension in IMAGE_EXTENSIONS:
             for image_path in self.image_dir.rglob(f"*{extension}"):
-                image_index.setdefault(image_path.stem.casefold(), image_path)
+                key = image_path.stem.casefold()
+                if key in image_index and image_index[key] != image_path:
+                    raise ValueError(f"Ambiguous image stem {key!r}: {image_index[key]} and {image_path}")
+                image_index[key] = image_path
 
         records: list[Record] = []
         missing_captions: list[str] = []
@@ -106,8 +112,27 @@ class GroundingChipDataset(Dataset):
         self.records = records
         self.class_to_id = self.ontology.class_to_id
 
+    @property
+    def epoch(self) -> int:
+        return int(self._epoch.item())
+
     def set_epoch(self, epoch: int) -> None:
-        self.epoch = int(epoch)
+        # Persistent DataLoader workers must see the parent's updated caption epoch.
+        self._epoch.fill_(int(epoch))
+
+    def subset(
+        self, indices: list[int], *, role: str,
+        transforms: GroundingTransforms, caption_policy: str,
+        split_metadata: dict[str, Any],
+    ) -> "GroundingChipDataset":
+        view = copy(self)
+        view.records = [self.records[index] for index in indices]
+        view.role = role
+        view.transforms = transforms
+        view.caption_policy = caption_policy
+        view._epoch = torch.zeros((), dtype=torch.int64).share_memory_()
+        view.split_metadata = split_metadata
+        return view
 
     def __len__(self) -> int:
         return len(self.records)

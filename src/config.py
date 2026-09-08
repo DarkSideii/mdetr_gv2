@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import math
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Iterable
@@ -84,6 +85,13 @@ def validate_config(config: dict[str, Any]) -> None:
     dataset_type = str(require(config, "data.dataset_type")).casefold()
     if dataset_type not in {"dota", "fair1m"}:
         raise ConfigError("data.dataset_type must be 'dota' or 'fair1m'.")
+
+    fraction = float(get(config, "data.holdout.fraction", 0.10))
+    if not math.isfinite(fraction) or not 0 < fraction < 1:
+        raise ConfigError("data.holdout.fraction must be between 0 and 1.")
+    split_seed = get(config, "data.holdout.seed", 42)
+    if isinstance(split_seed, bool) or not isinstance(split_seed, int) or split_seed < 0:
+        raise ConfigError("data.holdout.seed must be a non-negative integer.")
 
     image_size = int(require(config, "data.image_size"))
     if image_size != 704:

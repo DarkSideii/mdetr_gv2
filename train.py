@@ -71,10 +71,12 @@ def main() -> int:
     args = parser.parse_args()
     config = load_config(args.config, _append_explicit_overrides(args))
 
+    if args.output_dir:
+        config.setdefault("training", {})["output_dir"] = args.output_dir
     seed_everything(int(get(config, "training.seed", 42)))
+    train_loader, val_loader = build_dataloaders(config)
     model = build_model(config)
     criterion = build_criterion(config)
-    train_loader, val_loader = build_dataloaders(config)
     total, trainable = trainable_parameter_count(model)
     print(f"parameters total={total:,} initially_trainable={trainable:,}")
 
