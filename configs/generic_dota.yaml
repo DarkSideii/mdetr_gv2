@@ -65,7 +65,7 @@ loss:
   weights:
     encoder_token: 2.0
     encoder_intermediate_token: 1.0  # Per intermediate encoder layer; summed, not averaged.
-    encoder_objectness: 1.0
+    encoder_objectness: 2.0
     encoder_l1: 2.5
     encoder_gsiou: 1.0
     decoder_token: 1.0
@@ -98,8 +98,8 @@ scheduler:
 training:
   device: cuda
   precision: bf16
-  batch_size: 2
-  accumulation_steps: 16
+  batch_size: 8
+  accumulation_steps: 4
   workers: 4
   gradient_clip_norm: 0.1
   print_every: 20
@@ -113,7 +113,7 @@ training:
     - 300
   phases:
     encoder_pretrain:
-      epochs: 10
+      epochs: 200
       encoder_lr_scale: 1.0
     decoder_handoff:
       epochs: 2
