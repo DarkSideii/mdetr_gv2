@@ -129,7 +129,7 @@ The base loss weights deliberately prioritize encoder grounding during its stand
 ```text
 encoder final token/span                2.0
 encoder intermediate token/span         0.5 per earlier encoder layer
-encoder objectness                      1.0
+encoder objectness                      2.0
 encoder coarse-box L1                   2.5
 encoder coarse-box GSIoU                1.0
 decoder token/span                      1.0
