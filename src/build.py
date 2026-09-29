@@ -188,10 +188,10 @@ def build_criterion(config: dict[str, Any]) -> SetCriterion:
         image_size=image_size,
         encoder_token_weight=float(get(config, "loss.weights.encoder_token", 2.0)),
         encoder_intermediate_token_weight=float(
-            get(config, "loss.weights.encoder_intermediate_token", 1.0)
+            get(config, "loss.weights.encoder_intermediate_token", 0.5)
         ),
         encoder_objectness_weight=float(
-            get(config, "loss.weights.encoder_objectness", 1.0)
+            get(config, "loss.weights.encoder_objectness", 2.0)
         ),
         encoder_l1_weight=float(get(config, "loss.weights.encoder_l1", 2.5)),
         encoder_gsiou_weight=float(get(config, "loss.weights.encoder_gsiou", 1.0)),

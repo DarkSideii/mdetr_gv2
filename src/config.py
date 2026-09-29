@@ -194,7 +194,7 @@ def validate_config(config: dict[str, Any]) -> None:
         )
 
     phase_defaults = {
-        "encoder_pretrain": 10,
+        "encoder_pretrain": 200,
         "decoder_handoff": 2,
         "joint": 38,
         "localization": 10,

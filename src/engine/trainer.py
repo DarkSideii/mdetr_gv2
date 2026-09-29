@@ -186,7 +186,10 @@ def _phase_loss_scales(phase: TrainingPhase, epoch: int) -> LossScales:
         auxiliary = phase.auxiliary_start + progress * (
             phase.auxiliary_end - phase.auxiliary_start
         )
-    return replace(phase.loss_scales, auxiliary=auxiliary)
+    return replace(
+        phase.loss_scales,
+        auxiliary=phase.loss_scales.auxiliary * auxiliary,
+    )
 
 
 def _autocast_context(device: torch.device, precision: str):
