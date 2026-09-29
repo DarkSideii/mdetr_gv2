@@ -103,7 +103,14 @@ def build_training_phase(config: dict[str, Any], name: str) -> TrainingPhase:
         raise ValueError(f"Unknown phase '{name}'. Choose from: {', '.join(PHASE_NAMES)}")
 
     values = _phase_mapping(config, name)
-    epochs = int(values.get("epochs", 1))
+
+    phase_epoch_defaults = {
+        "encoder_pretrain": 200,
+        "decoder_handoff": 2,
+        "joint": 38,
+        "localization": 10,
+    }
+    epochs = int(values.get("epochs", phase_epoch_defaults[name]))
     if epochs < 1:
         raise ValueError(f"training.phases.{name}.epochs must be positive.")
 
