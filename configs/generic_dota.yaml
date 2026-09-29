@@ -64,7 +64,7 @@ loss:
     gsiou: 2.0
   weights:
     encoder_token: 2.0
-    encoder_intermediate_token: 1.0  # Per intermediate encoder layer; summed, not averaged.
+    encoder_intermediate_token: 0.5  # Per intermediate encoder layer; summed, not averaged.
     encoder_objectness: 2.0
     encoder_l1: 2.5
     encoder_gsiou: 1.0
