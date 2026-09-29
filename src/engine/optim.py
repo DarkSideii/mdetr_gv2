@@ -154,6 +154,7 @@ class WarmupCosinePhaseScheduler:
 
     def state_dict(self) -> dict[str, Any]:
         return {
+            "type": "cosine",
             "total_steps": self.total_steps,
             "warmup_steps": self.warmup_steps,
             "min_lr_ratio": self.min_lr_ratio,
@@ -161,10 +162,109 @@ class WarmupCosinePhaseScheduler:
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
+        # Checkpoints written before scheduler selection existed are cosine.
+        if state.get("type", "cosine") != "cosine":
+            raise ValueError("Cannot load a non-cosine state into the cosine scheduler.")
         self.total_steps = int(state.get("total_steps", self.total_steps))
         self.warmup_steps = int(state.get("warmup_steps", self.warmup_steps))
         self.min_lr_ratio = float(state.get("min_lr_ratio", self.min_lr_ratio))
         self.step_count = int(state.get("step_count", 0))
+        self.refresh()
+
+
+
+def _validate_step_schedule(
+    total_steps: int, warmup_steps: int, drop_step: int,
+    steps_per_epoch: int, gamma: float,
+) -> None:
+    for name, value in (
+        ("total_steps", total_steps), ("warmup_steps", warmup_steps),
+        ("drop_step", drop_step), ("steps_per_epoch", steps_per_epoch),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{name} must be an integer.")
+    if total_steps <= 0 or steps_per_epoch <= 0 or total_steps % steps_per_epoch:
+        raise ValueError("Step scheduling requires a whole positive number of epochs.")
+    if not 0 < drop_step < total_steps or drop_step % steps_per_epoch:
+        raise ValueError("The LR drop must be on an epoch boundary inside the planned run.")
+    if not 0 <= warmup_steps <= drop_step:
+        raise ValueError("Step-scheduler warmup must finish no later than the LR drop.")
+    if (
+        isinstance(gamma, bool) or not isinstance(gamma, (int, float))
+        or not math.isfinite(gamma) or not 0 < gamma < 1
+    ):
+        raise ValueError("step_gamma must be finite and strictly between 0 and 1.")
+
+
+class WarmupStepPhaseScheduler(WarmupCosinePhaseScheduler):
+    """Linear warmup, constant LR, then one drop for the final configured epochs.
+
+    Reuses only the existing scheduler's update/phase-scale bookkeeping. The
+    curve is not cosine. step_count counts completed optimizer-update boundaries;
+    refresh() sets the LR for the NEXT update, including the epoch after the drop.
+    """
+
+    def __init__(
+        self,
+        optimizer: torch.optim.Optimizer,
+        *,
+        total_steps: int,
+        warmup_steps: int,
+        drop_step: int,
+        steps_per_epoch: int,
+        gamma: float,
+    ) -> None:
+        _validate_step_schedule(total_steps, warmup_steps, drop_step, steps_per_epoch, gamma)
+        self.drop_step = drop_step
+        self.steps_per_epoch = steps_per_epoch
+        self.gamma = float(gamma)
+        # build_optimizer() supplies base_lr; also support a plain torch optimizer.
+        for group in optimizer.param_groups:
+            group.setdefault("base_lr", group["lr"])
+        super().__init__(
+            optimizer, total_steps=total_steps, warmup_steps=warmup_steps,
+            min_lr_ratio=self.gamma,
+        )
+
+    def _global_scale(self) -> float:
+        if self.warmup_steps > 0 and self.step_count < self.warmup_steps:
+            return max(1e-8, float(self.step_count + 1) / self.warmup_steps)
+        return self.gamma if self.step_count >= self.drop_step else 1.0
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "type": "step",
+            "total_steps": self.total_steps,
+            "warmup_steps": self.warmup_steps,
+            "step_count": self.step_count,
+            "drop_step": self.drop_step,
+            "steps_per_epoch": self.steps_per_epoch,
+            "gamma": self.gamma,
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if state.get("type", "cosine") != "step":
+            raise ValueError("Cannot load a non-step state into the step scheduler.")
+        if state["steps_per_epoch"] != self.steps_per_epoch:
+            raise ValueError(
+                "Optimizer updates per epoch changed since the step checkpoint. "
+                "Resume with the original data/batch/accumulation settings."
+            )
+        _validate_step_schedule(
+            state["total_steps"], state["warmup_steps"], state["drop_step"],
+            state["steps_per_epoch"], state["gamma"],
+        )
+        count = state["step_count"]
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise ValueError("Saved scheduler step_count must be a non-negative integer.")
+        self.total_steps = state["total_steps"]
+        self.warmup_steps = state["warmup_steps"]
+        self.drop_step = state["drop_step"]
+        self.gamma = float(state["gamma"])
+        self.min_lr_ratio = self.gamma
+        self.step_count = count
+        # Preserve the saved drop point, even if the requested total epochs grew.
+        # A continuation never restarts warmup, raises LR, or adds a second drop.
         self.refresh()
 
 
@@ -173,11 +273,41 @@ def build_scheduler(
     *,
     total_steps: int,
     warmup_steps: int,
-    min_lr_ratio: float,
+    min_lr_ratio: float = 0.01,
+    scheduler_type: str = "cosine",
+    steps_per_epoch: int | None = None,
+    step_drop_last_epochs: int = 10,
+    step_gamma: float = 0.1,
 ) -> WarmupCosinePhaseScheduler:
-    return WarmupCosinePhaseScheduler(
+    scheduler_type = str(scheduler_type).casefold()
+    if scheduler_type == "cosine":
+        return WarmupCosinePhaseScheduler(
+            optimizer,
+            total_steps=total_steps,
+            warmup_steps=warmup_steps,
+            min_lr_ratio=min_lr_ratio,
+        )
+    if scheduler_type != "step":
+        raise ValueError("scheduler.type must be 'cosine' or 'step'.")
+    if (
+        isinstance(steps_per_epoch, bool) or not isinstance(steps_per_epoch, int)
+        or steps_per_epoch <= 0
+    ):
+        raise ValueError("Step scheduling requires positive steps_per_epoch.")
+    if (
+        isinstance(step_drop_last_epochs, bool)
+        or not isinstance(step_drop_last_epochs, int) or step_drop_last_epochs <= 0
+        or step_drop_last_epochs * steps_per_epoch >= total_steps
+    ):
+        raise ValueError(
+            "scheduler.step_drop_last_epochs must be a positive integer smaller "
+            "than the selected phase's epoch count."
+        )
+    return WarmupStepPhaseScheduler(
         optimizer,
         total_steps=total_steps,
         warmup_steps=warmup_steps,
-        min_lr_ratio=min_lr_ratio,
+        drop_step=total_steps - step_drop_last_epochs * steps_per_epoch,
+        steps_per_epoch=steps_per_epoch,
+        gamma=step_gamma,
     )

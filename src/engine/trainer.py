@@ -21,7 +21,9 @@ from ..losses.box_ops import box_cxcywh_to_xyxy, box_iou
 from ..losses.criterion import LossScales, SetCriterion
 from ..utils import move_targets_to_device
 from .evaluator import CocoHBBAccumulator
-from .optim import WarmupCosinePhaseScheduler, build_optimizer, build_scheduler
+from .optim import (
+    WarmupCosinePhaseScheduler, WarmupStepPhaseScheduler, build_optimizer, build_scheduler,
+)
 
 
 PHASE_NAMES = (
@@ -918,11 +920,23 @@ def train(
     updates_per_epoch = max(1, math.ceil(len(train_loader) / accumulation))
     total_steps = phase.epochs * updates_per_epoch
     warmup_fraction = float(get(config, "scheduler.warmup_fraction", 0.05))
+    scheduler_type = str(get(config, "scheduler.type", "cosine")).casefold()
+    if resume_checkpoint is not None:
+        saved_type = resume_checkpoint["scheduler"].get("type", "cosine")
+        if scheduler_type != saved_type:
+            raise ValueError(
+                f"Cannot resume a {saved_type} checkpoint with scheduler.type={scheduler_type}. "
+                "Use the saved scheduler type to resume, or start a separate experiment."
+            )
     scheduler: WarmupCosinePhaseScheduler = build_scheduler(
         optimizer,
         total_steps=total_steps,
         warmup_steps=round(total_steps * warmup_fraction),
         min_lr_ratio=float(get(config, "scheduler.min_lr_ratio", 0.01)),
+        scheduler_type=scheduler_type,
+        steps_per_epoch=updates_per_epoch,
+        step_drop_last_epochs=get(config, "scheduler.step_drop_last_epochs", 10),
+        step_gamma=float(get(config, "scheduler.step_gamma", 0.1)),
     )
     scheduler.set_phase_scales(
         encoder=phase.encoder_lr_scale,
@@ -958,6 +972,22 @@ def train(
     print(f"\n{phase.label}")
     print(f"epochs: {phase.epochs}")
     print(f"output: {phase_output}")
+    if isinstance(scheduler, WarmupStepPhaseScheduler):
+        print(
+            f"scheduler: step | warmup_updates={scheduler.warmup_steps} | "
+            f"LR x{scheduler.gamma:g} from epoch "
+            f"{scheduler.drop_step // scheduler.steps_per_epoch + 1} (one drop)"
+        )
+    else:
+        print(
+            f"scheduler: cosine | warmup_updates={scheduler.warmup_steps} | "
+            f"min_lr_ratio={scheduler.min_lr_ratio:g}"
+        )
+    if resume_checkpoint is not None:
+        print(
+            f"scheduler restored at update {scheduler.step_count}; "
+            "saved schedule retained (no LR restart)."
+        )
     if initialization_source:
         print(f"initialized from: {initialization_source}")
     print(

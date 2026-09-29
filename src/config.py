@@ -154,8 +154,14 @@ def validate_config(config: dict[str, Any]) -> None:
     if token_negative_ratio < 0:
         raise ConfigError("loss.encoder_token_negative_ratio must be non-negative.")
 
+    if get(config, "loss.weights.encoder_intermediate_token_total") is not None:
+        raise ConfigError(
+            "loss.weights.encoder_intermediate_token_total is obsolete; use "
+            "loss.weights.encoder_intermediate_token, a weight PER intermediate "
+            "encoder layer, not a shared total."
+        )
+
     obsolete_keys = (
-        "loss.weights.encoder_intermediate_token",
         "loss.weights.objectness",
         "loss.weights.l1",
         "loss.weights.gsiou",
@@ -169,7 +175,7 @@ def validate_config(config: dict[str, Any]) -> None:
 
     for key in (
         "loss.weights.encoder_token",
-        "loss.weights.encoder_intermediate_token_total",
+        "loss.weights.encoder_intermediate_token",
         "loss.weights.encoder_objectness",
         "loss.weights.encoder_l1",
         "loss.weights.encoder_gsiou",
@@ -199,6 +205,34 @@ def validate_config(config: dict[str, Any]) -> None:
             raise ConfigError(
                 f"training.phases.{name}.epochs must be a positive integer."
             )
+
+    scheduler = get(config, "scheduler", {})
+    if not isinstance(scheduler, dict):
+        raise ConfigError("scheduler must be a mapping.")
+    if str(scheduler.get("type", "cosine")).casefold() not in {"cosine", "step"}:
+        raise ConfigError("scheduler.type must be 'cosine' or 'step'.")
+    for key, default, lower, upper, strict_upper in (
+        ("warmup_fraction", 0.05, 0.0, 1.0, True),
+        ("min_lr_ratio", 0.01, 0.0, 1.0, False),
+        ("step_gamma", 0.1, 0.0, 1.0, True),
+    ):
+        raw_value = scheduler.get(key, default)
+        try:
+            value = float(raw_value)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"scheduler.{key} must be a finite number.") from exc
+        invalid = (
+            isinstance(raw_value, bool) or not math.isfinite(value) or value < lower
+            or (value >= upper if strict_upper else value > upper)
+            or (key == "step_gamma" and value == 0)
+        )
+        if invalid:
+            raise ConfigError(f"Invalid scheduler.{key}: {raw_value!r}.")
+    last_epochs = scheduler.get("step_drop_last_epochs", 10)
+    if isinstance(last_epochs, bool) or not isinstance(last_epochs, int) or last_epochs < 1:
+        raise ConfigError("scheduler.step_drop_last_epochs must be a positive integer.")
+    # Check the drop against ONLY the selected phase in build_scheduler(). Other
+    # phases can be shorter and may use cosine when they are run separately.
 
     phase_scale_keys = (
         "training.phases.encoder_pretrain.encoder_lr_scale",

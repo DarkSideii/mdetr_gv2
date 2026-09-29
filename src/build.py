@@ -5,7 +5,7 @@ from pathlib import Path
 
 from torch.utils.data import DataLoader
 
-from .config import get
+from .config import ConfigError, get
 from .data.collate import collate_grounding_batch
 from .data.dataset import GroundingChipDataset
 from .data.holdout import (
@@ -166,6 +166,12 @@ def build_model(config: dict[str, Any]) -> MDETRGv2:
 
 
 def build_criterion(config: dict[str, Any]) -> SetCriterion:
+    if get(config, "loss.weights.encoder_intermediate_token_total") is not None:
+        raise ConfigError(
+            "loss.weights.encoder_intermediate_token_total is obsolete; use "
+            "loss.weights.encoder_intermediate_token, a weight PER intermediate "
+            "encoder layer, not a shared total."
+        )
     image_size = int(get(config, "data.image_size", 704))
     gamma = float(get(config, "loss.gsiou.gamma", -3.0))
     kappa = float(get(config, "loss.gsiou.kappa", 16.0))
@@ -181,8 +187,8 @@ def build_criterion(config: dict[str, Any]) -> SetCriterion:
         matcher,
         image_size=image_size,
         encoder_token_weight=float(get(config, "loss.weights.encoder_token", 2.0)),
-        encoder_intermediate_token_total_weight=float(
-            get(config, "loss.weights.encoder_intermediate_token_total", 1.0)
+        encoder_intermediate_token_weight=float(
+            get(config, "loss.weights.encoder_intermediate_token", 1.0)
         ),
         encoder_objectness_weight=float(
             get(config, "loss.weights.encoder_objectness", 1.0)

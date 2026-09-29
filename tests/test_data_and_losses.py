@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import csv
+import json
+import os
+import re
 from pathlib import Path
+
+import yaml
 
 import pytest
 import torch
 
 from src.data.box_format import parse_hbb_annotation
+from src.data.captions import captions_for_image, load_caption_table
 from src.data.label_normalization import normalize_label, validate_label
 from src.losses.gsiou import aligned_gsiou_loss, pairwise_gsiou
 
@@ -44,6 +51,131 @@ def test_gsiou_basic_contract():
     assert torch.isfinite(scores).all()
 
 
+def _require_real_data_config(config_name: str):
+    """Use local ignored YAMLs when present; make absence fatal only when requested."""
+    required = os.environ.get("MDETR_GV2_REQUIRE_REAL_DATA_TESTS") == "1"
+    config_path = Path(__file__).resolve().parents[1] / "configs" / config_name
+    if not config_path.is_file():
+        message = f"Local config is unavailable: {config_path}"
+        if required:
+            pytest.fail(message)
+        pytest.skip(message)
+
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    root = Path(config["data"]["root"]).expanduser().resolve()
+    if not root.is_dir():
+        message = f"Dataset root is unavailable: {root}"
+        if required:
+            pytest.fail(message)
+        pytest.skip(message)
+    return config, root
+
+
+def test_numbered_caption_parser_and_supported_layouts(tmp_path):
+    """Portable parser regression; no external fixture file is required."""
+    expected = [
+        "A ship is visible beside several small-vehicles.",
+        "Several small-vehicles are near a ship.",
+        "A ship and small-vehicles are present.",
+        "Small-vehicles appear close to a ship.",
+        "The scene contains a ship and several small-vehicles.",
+    ]
+    numbered = " ".join(f"{i}) {caption}" for i, caption in enumerate(expected, 1))
+    path = tmp_path / "captions.csv"
+
+    cells = [
+        numbered,
+        "\n".join(f"{i}) {caption}" for i, caption in enumerate(expected, 1)),
+        " ".join(f"{i}. {caption}" for i, caption in enumerate(expected, 1)),
+        json.dumps(expected),
+        " || ".join(expected),
+    ]
+    for raw in cells:
+        with path.open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["image", "set", "captions"])
+            writer.writerow(["sample.png", "train", raw])
+        parsed = captions_for_image(load_caption_table(path), Path("sample.png"))
+        assert parsed == expected
+        assert all(not re.search(r"(?:^|\s)[1-5][.)](?=\s|$)", caption) for caption in parsed)
+
+    # Five separate columns and one-caption-per-row remain supported.
+    for multi_column in (True, False):
+        with path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle)
+            if multi_column:
+                writer.writerow(["image", *[f"caption_{i}" for i in range(1, 6)]])
+                writer.writerow(["sample.png", *expected])
+            else:
+                writer.writerow(["image", "caption"])
+                writer.writerows(["sample.png", caption] for caption in expected)
+        assert captions_for_image(load_caption_table(path), Path("sample.png")) == expected
+
+    ordinary = "A B737-800 plane is near gate 2. A ship is 1.5 m away."
+    bad_cells = [
+        "1) A ship. 3) Another ship.",
+        "1) A ship. 2)",
+        "1) A ship. 2) Another ship. 2) A third ship.",
+        '["A ship.", 2]',
+        '["A ship.",',
+        "A ship. || || Another ship.",
+    ]
+    for cell in [ordinary, json.dumps(ordinary), *bad_cells]:
+        with path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["image", "captions"])
+            writer.writerow(["sample.png", cell])
+        if cell in bad_cells:
+            with pytest.raises(ValueError, match="row 2.*sample.png.*captions"):
+                load_caption_table(path)
+        else:
+            assert captions_for_image(load_caption_table(path), Path("sample.png")) == [ordinary]
+
+
+@pytest.mark.parametrize("config_name", ["gv2_dota.yaml", "gv2_fair1m.yaml"])
+def test_real_caption_csvs_parse_every_row_to_five_clean_alternatives(config_name):
+    """Integration regression against the actual DOTA/FAIR1M CSVs named by local YAML."""
+    config, root = _require_real_data_config(config_name)
+
+    for split_name in ("train", "test"):
+        split = config["data"]["splits"][split_name]
+        csv_path = Path(split["captions"])
+        if not csv_path.is_absolute():
+            csv_path = root / csv_path
+        if not csv_path.is_file():
+            required = os.environ.get("MDETR_GV2_REQUIRE_REAL_DATA_TESTS") == "1"
+            message = f"Caption CSV is unavailable: {csv_path}"
+            if required:
+                pytest.fail(message)
+            pytest.skip(message)
+
+        table = load_caption_table(csv_path)
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        assert rows, f"No caption rows in {csv_path}"
+
+        for row_number, row in enumerate(rows, start=2):
+            image = row.get("image", "").strip()
+            raw = row.get("captions", "")
+            assert image, f"Missing image at {csv_path}:{row_number}"
+
+            # Independently verify the real CSV cell itself contains five numbered alternatives.
+            numbers = re.findall(r"(?<!\S)([1-5])[.)](?=\s|$)", raw)
+            assert numbers == ["1", "2", "3", "4", "5"], (
+                f"Expected five numbered captions at {csv_path}:{row_number}, got {numbers}"
+            )
+
+            parsed = captions_for_image(table, Path(image))
+            assert len(parsed) == 5, (
+                f"{csv_path}:{row_number} ({image}) parsed to {len(parsed)} captions"
+            )
+            assert all(parsed)
+            assert all(
+                not re.search(r"(?:^|\s)[1-5][.)](?=\s|$)", caption)
+                for caption in parsed
+            ), f"List numbering survived parsing at {csv_path}:{row_number}"
+
+
 def _split_fixture(tmp_path, dataset_type="dota"):
     import csv
     from PIL import Image
@@ -58,7 +190,7 @@ def _split_fixture(tmp_path, dataset_type="dota"):
     captions = root / "train" / "captions.csv"
     with captions.open("w", newline="") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["image", "caption_1", "caption_2"])
+        writer.writerow(["image", "set", "captions"])
         for source in range(10):
             for chip in range(1, 4):
                 stem = f"P{source:04d}_{chip}" if dataset_type == "dota" else f"t_{source}_{chip}"
@@ -66,13 +198,18 @@ def _split_fixture(tmp_path, dataset_type="dota"):
                 (annotations / f"{stem}.txt").write_text(
                     f"2 2 8 2 8 8 2 8 {label} 0\n", encoding="utf-8"
                 )
-                writer.writerow([f"{stem}.png", f"A {label} is visible.", f"The {label} is here."])
+                alternatives = [f"A {label} is visible.", f"The {label} is here.",
+                                f"Near the shore is a {label}.", f"A {label} rests on the water.",
+                                f"On the water, a {label} is present."]
+                writer.writerow([f"{stem}.png", "train", "\n".join(
+                    f"{i}) {caption}" for i, caption in enumerate(alternatives, 1)
+                )])
     return {
         "data": {
             "dataset_type": dataset_type, "root": str(root), "image_size": 16,
             "splits": {
                 "train": {"directory": "train", "annotation_dir": annotation_dir,
-                          "captions": "train/captions.csv", "caption_policy": "cycle"},
+                          "captions": "train/captions.csv", "caption_policy": "random"},
                 "val": {"directory": "val", "annotation_dir": annotation_dir,
                         "captions": "val/captions.csv"},
             },
@@ -84,7 +221,7 @@ def _split_fixture(tmp_path, dataset_type="dota"):
 
 
 @pytest.mark.parametrize("dataset_type", ["dota", "fair1m"])
-def test_holdout_groups_captions_and_transforms_without_reading_test(tmp_path, dataset_type):
+def test_holdout_groups_captions_and_transforms_without_reading_test(tmp_path, dataset_type, monkeypatch):
     from copy import deepcopy
     from src.build import build_dataloaders
     from src.data.holdout import source_from_chip_name
@@ -100,7 +237,7 @@ def test_holdout_groups_captions_and_transforms_without_reading_test(tmp_path, d
     val_sources = {source_from_chip_name(r.image_path.name, dataset_type) for r in validation.records}
     assert not train_sources & val_sources
     assert len(train_sources | val_sources) == 10
-    assert all(len(r.captions) == 2 for r in training.records + validation.records)
+    assert all(len(r.captions) == 5 for r in training.records + validation.records)
     assert all("train" in r.image_path.parts for r in validation.records)
 
     first_image, first_target = validation[0]
@@ -108,12 +245,33 @@ def test_holdout_groups_captions_and_transforms_without_reading_test(tmp_path, d
     validation.set_epoch(8)
     next_image, next_target = validation[0]
     assert torch.equal(first_image, next_image)
-    assert first_target["caption"] == next_target["caption"]
+    assert first_target["caption"] == next_target["caption"] == validation.records[0].captions[0]
     assert torch.equal(first_target["boxes_abs"], torch.tensor([[2., 2., 8., 8.]]))
     _, augmented = training[0]
     assert torch.equal(augmented["boxes_abs"], torch.tensor([[7., 2., 13., 8.]]))
     training._epoch.fill_(9)
     assert training.epoch == 9
+    # Verify that random selection draws an index over all five alternatives.
+    # This tests the mechanism, not a flaky "exactly 20% in ten epochs" assertion.
+    record = training.records[0]
+    assert training.caption_policy == "random"
+    sampled = []
+    seeds = []
+    for choice in range(5):
+        def draw(high, size, *, generator, selected=choice):
+            assert high == 5 and size == (1,)
+            seeds.append(generator.initial_seed())
+            return torch.tensor([selected])
+        with monkeypatch.context() as patch:
+            patch.setattr(torch, "randint", draw)
+            training.set_epoch(choice)
+            sampled.append(training._select_caption(record, 0))
+    assert sampled == list(record.captions)
+    assert len(set(seeds)) == 5
+    training.set_epoch(3)
+    chosen = training._select_caption(record, 0)
+    assert chosen == training._select_caption(record, 0)
+
     if dataset_type == "dota":
         from src.data.collate import collate_grounding_batch
         worker_loader = torch.utils.data.DataLoader(
@@ -126,7 +284,10 @@ def test_holdout_groups_captions_and_transforms_without_reading_test(tmp_path, d
             training.set_epoch(1)
             epoch1 = {t["file_name"]: t["caption"] for _, ts, _ in worker_loader for t in ts}
             assert epoch0.keys() == epoch1.keys()
-            assert all(epoch0[key] != epoch1[key] for key in epoch0)
+            assert any(epoch0[key] != epoch1[key] for key in epoch0)
+            # The parent's current epoch gives the exact same choices as workers.
+            assert epoch1 == {r.image_path.name: training._select_caption(r, i)
+                              for i, r in enumerate(training.records)}
         finally:
             if worker_loader._iterator is not None:
                 worker_loader._iterator._shutdown_workers()
@@ -232,13 +393,21 @@ def test_final_test_is_explicit_disjoint_and_does_not_need_training_images(tmp_p
     (root / "val" / annotation_dir / f"{stem}.txt").write_text(f"2 2 8 2 8 8 2 8 {label} 0\n")
     with (root / "val" / "captions.csv").open("w", newline="") as handle:
         writer = csv.writer(handle)
-        writer.writerow(["image", "caption"])
-        writer.writerow([image.name, f"A {label} is visible."])
+        writer.writerow(["image", "set", "captions"])
+        first_caption = f"A {label} is visible."
+        writer.writerow([image.name, "val", "\n".join(
+            [f"1) {first_caption}"] + [f"{i}) The {label} is near dock {i}." for i in range(2, 6)]
+        )])
     with pytest.raises(ValueError, match="requires the checkpoint"):
         build_evaluation_loader(config, split="test")
     test = build_evaluation_loader(config, split="test", training_split=metadata)
     assert test.dataset.role == "test" and len(test.dataset) == 1
     assert not test.dataset.transforms.train
+    assert test.dataset.caption_policy == "first"
+    assert len(test.dataset.records[0].captions) == 5
+    for epoch in (0, 1, 20):
+        test.dataset.set_epoch(epoch)
+        assert test.dataset[0][1]["caption"] == first_caption
     copyfile(training.dataset.records[0].image_path, image)
     with pytest.raises(ValueError, match="duplicates an image"):
         build_evaluation_loader(config, split="test", training_split=metadata)
@@ -252,3 +421,119 @@ def test_final_test_is_explicit_disjoint_and_does_not_need_training_images(tmp_p
     (root / "train").rename(root / "training_offline")
     test = build_evaluation_loader(config, split="test", training_split=metadata)
     assert len(list(test)) == 1
+
+
+def test_caption_fix_keeps_membership_but_invalidates_old_caption_fingerprint(tmp_path):
+    """Never silently pair fixed captions with an old run's manifest/checkpoint."""
+    from dataclasses import replace
+    from src.build import _raw_dataset
+    from src.data.holdout import check_checkpoint_split, partition_training_records
+
+    config = _split_fixture(tmp_path)
+    dataset = _raw_dataset(config)
+    old_records = [replace(r, captions=(" ".join(
+        f"{i}) {caption}" for i, caption in enumerate(r.captions, 1)
+    ),)) for r in dataset.records]
+    old_path, new_path = tmp_path / "old.json", tmp_path / "new.json"
+    kwargs = dict(root=dataset.root, dataset_type="dota", fraction=0.1, seed=42)
+    old_train, old_val, old_meta = partition_training_records(
+        old_records, manifest_path=old_path, **kwargs
+    )
+    new_train, new_val, new_meta = partition_training_records(
+        dataset.records, manifest_path=new_path, **kwargs
+    )
+    assert (old_train, old_val) == (new_train, new_val)
+    assert old_meta["fingerprint"] != new_meta["fingerprint"]
+    with pytest.raises(ValueError, match="saved training holdout differs"):
+        partition_training_records(dataset.records, manifest_path=old_path, **kwargs)
+    with pytest.raises(ValueError, match="Checkpoint and current train/validation split differ"):
+        check_checkpoint_split({"data_split": old_meta}, new_meta)
+
+
+def test_encoder_auxiliary_weight_config_and_legacy_key_rejection():
+    """The YAML and --set key must reach the criterion without silent fallback."""
+    from copy import deepcopy
+    from src.build import build_criterion
+    from src.config import ConfigError, load_config, validate_config
+
+    root = Path(__file__).resolve().parents[1]
+    # Only templates are required in a fresh clone; local configs are Git-ignored.
+    for name in ("generic_dota.yaml", "generic_fair1m.yaml", "gv2_dota.yaml", "gv2_fair1m.yaml"):
+        path = root / "configs" / name
+        if name.startswith("gv2_") and not path.is_file():
+            continue
+        config = load_config(path)
+        weights = config["loss"]["weights"]
+        assert "encoder_intermediate_token_total" not in weights
+        criterion = build_criterion(config)
+        assert criterion.encoder_intermediate_token_weight == float(weights["encoder_intermediate_token"])
+        overridden = load_config(path, ["loss.weights.encoder_intermediate_token=0.4"])
+        assert build_criterion(overridden).encoder_intermediate_token_weight == 0.4
+        # Reject the old key even when both keys are supplied; never reinterpret it.
+        old = deepcopy(config)
+        old["loss"]["weights"]["encoder_intermediate_token_total"] = 1.0
+        for check in (validate_config, build_criterion):
+            with pytest.raises(ConfigError, match="encoder_intermediate_token_total is obsolete"):
+                check(old)
+        with pytest.raises(ConfigError, match="encoder_intermediate_token.*non-negative"):
+            load_config(path, ["loss.weights.encoder_intermediate_token=-0.1"])
+
+
+@pytest.mark.parametrize("encoder_layers", [1, 3, 4, 6])
+def test_encoder_auxiliary_token_losses_and_gradients_are_per_layer(encoder_layers):
+    """Exact loss/gradient check, including zero auxiliaries and disabled weighting."""
+    from src.build import build_criterion
+    from src.losses.criterion import LossScales
+
+    # One exact box and one supervised token give an unambiguous Hungarian match.
+    def token_logits(value):
+        return torch.tensor([[[-100.0, value, -100.0, 0.0]]], requires_grad=True)
+
+    final_logits = token_logits(0.7)
+    intermediate_logits = [token_logits(0.2 * i) for i in range(encoder_layers - 1)]
+    query_mask = torch.tensor([[True]])
+    outputs = {
+        "encoder_outputs": {
+            "pred_boxes": torch.tensor([[[0.5, 0.5, 0.2, 0.2]]], requires_grad=True),
+            "pred_token_logits": final_logits,
+            "pred_objectness": torch.tensor([[-0.3]], requires_grad=True),
+            "query_mask": query_mask,
+        },
+        "encoder_grounding_aux": [
+            {"pred_token_logits": logits, "query_mask": query_mask}
+            for logits in intermediate_logits
+        ],
+        "text_offsets": torch.tensor([[[0, 0], [0, 4], [0, 0]]]),
+        "valid_token_mask": torch.tensor([[False, True, False]]),
+    }
+    targets = [{"boxes": torch.tensor([[0.5, 0.5, 0.2, 0.2]]),
+                "phrase_spans": torch.tensor([[0, 4]])}]
+    phase_scale = 0.5
+    for weight in (0.0, 0.4, 1.0):
+        criterion = build_criterion({"loss": {"weights": {
+            "encoder_intermediate_token": weight, "encoder_objectness": 2.0,
+        }}})
+        losses = criterion(outputs, targets, loss_scales=LossScales(
+            encoder=phase_scale, decoder=0.0, auxiliary=0.25,
+        ))
+        # Compute expected CE independently, rather than reuse criterion._token_loss.
+        final_ce = -final_logits.log_softmax(-1)[0, 0, 1]
+        auxiliary_ce = sum(-logits.log_softmax(-1)[0, 0, 1] for logits in intermediate_logits)
+        expected = phase_scale * (
+            2.0 * final_ce + weight * auxiliary_ce
+            + 2.0 * losses["encoder_objectness"]
+            + 2.5 * losses["encoder_l1"] + losses["encoder_gsiou"]
+        )
+        torch.testing.assert_close(losses["loss_total"], expected)
+        assert losses["loss_decoder_total"].item() == 0.0
+        assert sum(k.startswith("encoder_layer_") for k in losses) == encoder_layers - 1
+        # No depth normalization of any intermediate logit's gradient.
+        all_logits = [final_logits, *intermediate_logits]
+        gradients = torch.autograd.grad(losses["loss_total"], all_logits)
+        for logits, gradient, coefficient in zip(
+            all_logits, gradients, [2.0, *([weight] * (encoder_layers - 1))],
+        ):
+            expected_gradient = logits.detach().softmax(-1)
+            expected_gradient[0, 0, 1] -= 1.0
+            expected_gradient *= phase_scale * coefficient
+            torch.testing.assert_close(gradient, expected_gradient)

@@ -64,7 +64,7 @@ class SetCriterion(nn.Module):
         *,
         image_size: int = 704,
         encoder_token_weight: float = 2.0,
-        encoder_intermediate_token_total_weight: float = 1.0,
+        encoder_intermediate_token_weight: float = 1.0,
         encoder_objectness_weight: float = 1.0,
         encoder_l1_weight: float = 2.5,
         encoder_gsiou_weight: float = 1.0,
@@ -82,7 +82,7 @@ class SetCriterion(nn.Module):
             raise ValueError("token_negative_ratio must be non-negative.")
         for name, value in (
             ("encoder_token_weight", encoder_token_weight),
-            ("encoder_intermediate_token_total_weight", encoder_intermediate_token_total_weight),
+            ("encoder_intermediate_token_weight", encoder_intermediate_token_weight),
             ("encoder_objectness_weight", encoder_objectness_weight),
             ("encoder_l1_weight", encoder_l1_weight),
             ("encoder_gsiou_weight", encoder_gsiou_weight),
@@ -97,8 +97,8 @@ class SetCriterion(nn.Module):
         self.matcher = matcher
         self.image_size = image_size
         self.encoder_token_weight = float(encoder_token_weight)
-        self.encoder_intermediate_token_total_weight = float(
-            encoder_intermediate_token_total_weight
+        self.encoder_intermediate_token_weight = float(
+            encoder_intermediate_token_weight
         )
         self.encoder_objectness_weight = float(encoder_objectness_weight)
         self.encoder_l1_weight = float(encoder_l1_weight)
@@ -312,17 +312,13 @@ class SetCriterion(nn.Module):
                     encoder_indices,
                 )
 
-            # The configured intermediate-token weight is a fixed total budget,
-            # divided across however many non-final encoder layers exist.
+            # Apply the full configured weight to every non-final encoder layer.
+            # Sum auxiliary grounding losses; do not divide by encoder depth.
             intermediate_total = zero
-            if intermediate:
-                per_layer_weight = (
-                    self.encoder_intermediate_token_total_weight / len(intermediate)
+            for index in range(len(intermediate)):
+                intermediate_total = intermediate_total + (
+                    self.encoder_intermediate_token_weight * losses[f"encoder_layer_{index}_token"]
                 )
-                for index in range(len(intermediate)):
-                    intermediate_total = intermediate_total + per_layer_weight * losses[
-                        f"encoder_layer_{index}_token"
-                    ]
 
             encoder_total = scales.encoder * (
                 self.encoder_token_weight * losses["encoder_token"]

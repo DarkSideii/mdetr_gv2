@@ -15,8 +15,82 @@ def _clean_caption(value: str) -> str:
     return re.sub(r"\s+", " ", value.strip())
 
 
+# Numbering is a container format, not part of the caption sent to the model.
+# Match a delimiter followed by whitespace/end, so decimals such as 1.5 and
+# aircraft identifiers such as B737-800 are not mistaken for list markers.
+_NUMBERED_CAPTION_RE = re.compile(r"(?<!\S)(\d+)([.)])(?=\s|$)")
+
+
+def _split_caption_text(value: str) -> list[str]:
+    raw = value.strip()
+    if not raw:
+        return []
+    if "||" in raw:
+        parts = raw.split("||")
+        if any(not part.strip() for part in parts):
+            raise ValueError("Empty alternative in a ||-separated caption list.")
+        return [caption for part in parts for caption in _split_caption_text(part)]
+
+    markers = list(_NUMBERED_CAPTION_RE.finditer(raw))
+    if not markers or markers[0].start() != 0:
+        # Do not split normal prose merely because it contains a number.
+        # A prefixed numbered list, however, must not reach CLIP as one caption.
+        if len(markers) > 1 and markers[0].group(1) == "1":
+            raise ValueError("Remove the preamble before the numbered caption list.")
+        return [_clean_caption(raw)]
+
+    # Prefer line-start markers when the list is multiline. For inline lists,
+    # follow the initial delimiter: a sentence ending in "dock 2." must not
+    # split a list written with "1) ... 2) ...".
+    line_markers = [marker for marker in markers
+                    if not raw[:marker.start()].rsplit("\n", 1)[-1].strip()]
+    markers = (line_markers if len(line_markers) > 1 else
+               [marker for marker in markers if marker.group(2) == markers[0].group(2)])
+
+    numbers = [int(marker.group(1)) for marker in markers]
+    if len(markers) > 1 and (
+        numbers != list(range(1, len(markers) + 1))
+        or len({marker.group(2) for marker in markers}) != 1
+    ):
+        raise ValueError(
+            "Numbered captions must use consecutive markers starting at 1 "
+            "with the same delimiter (1) ... 2) ... 3) ...)."
+        )
+    result = []
+    for index, marker in enumerate(markers):
+        end = markers[index + 1].start() if index + 1 < len(markers) else len(raw)
+        caption = _clean_caption(raw[marker.end():end])
+        if not caption:
+            raise ValueError(f"Empty caption at numbered item {numbers[index]}.")
+        result.append(caption)
+    return result
+
+
+def _parse_caption_cell(value: str) -> list[str]:
+    """Read a cell once; never retain a serialized list as an extra caption."""
+    raw = value.strip()
+    if not raw:
+        return []
+    if raw.startswith(('[', '"')):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            # A quoted sentence is ordinary text unless it is valid JSON.
+            if not raw.startswith("["):
+                return _split_caption_text(raw)
+            raise ValueError("Malformed JSON caption list.") from exc
+        if isinstance(parsed, str):
+            return _split_caption_text(parsed)
+        if not isinstance(parsed, list) or any(
+            not isinstance(item, str) or not item.strip() for item in parsed
+        ):
+            raise ValueError("A JSON caption list must contain nonempty strings.")
+        return [caption for item in parsed for caption in _split_caption_text(item)]
+    return _split_caption_text(raw)
+
+
 def load_caption_table(path: str | Path) -> dict[str, list[str]]:
-    """Load either five-caption columns or one-caption-per-row CSV layouts."""
+    """Load numbered/JSON/|| lists, caption columns, or one caption per row."""
     csv_path = Path(path).expanduser().resolve()
     if not csv_path.is_file():
         raise FileNotFoundError(f"Caption CSV does not exist: {csv_path}")
@@ -25,7 +99,7 @@ def load_caption_table(path: str | Path) -> dict[str, list[str]]:
     with csv_path.open("r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
         fieldnames = reader.fieldnames or []
-        lowered = {name.casefold(): name for name in fieldnames}
+        lowered = {name.strip().casefold(): name for name in fieldnames}
 
         image_column = next((lowered[c] for c in IMAGE_COLUMNS if c in lowered), None)
         if image_column is None:
@@ -37,17 +111,16 @@ def load_caption_table(path: str | Path) -> dict[str, list[str]]:
             name
             for name in fieldnames
             if CAPTION_COLUMN_RE.fullmatch(name.strip())
-            and name.casefold() not in IMAGE_COLUMNS
+            and name.strip().casefold() not in IMAGE_COLUMNS
         ]
-        json_column = lowered.get("captions")
 
-        if not caption_columns and json_column is None:
+        if not caption_columns:
             raise ValueError(
                 "Could not find caption columns. Expected caption, caption_1..5, "
-                "sentence_1..5, text, or a JSON 'captions' column."
+                "sentence_1..5, text, or a numbered/JSON 'captions' column."
             )
 
-        for row in reader:
+        for row_number, row in enumerate(reader, start=2):
             raw_image = (row.get(image_column) or "").strip()
             if not raw_image:
                 continue
@@ -56,21 +129,13 @@ def load_caption_table(path: str | Path) -> dict[str, list[str]]:
 
             captions: list[str] = []
             for column in caption_columns:
-                value = _clean_caption(row.get(column) or "")
-                if value:
-                    captions.append(value)
-
-            if json_column:
-                raw = (row.get(json_column) or "").strip()
-                if raw:
-                    try:
-                        parsed = json.loads(raw)
-                    except json.JSONDecodeError:
-                        parsed = [part for part in re.split(r"\s*\|\|\s*", raw) if part]
-                    if isinstance(parsed, str):
-                        parsed = [parsed]
-                    if isinstance(parsed, list):
-                        captions.extend(_clean_caption(str(item)) for item in parsed if str(item).strip())
+                try:
+                    captions.extend(_parse_caption_cell(row.get(column) or ""))
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid captions in {csv_path}, row {row_number}, "
+                        f"image {raw_image!r}, column {column!r}: {exc}"
+                    ) from exc
 
             deduped = list(dict.fromkeys(captions))
             for key in keys:

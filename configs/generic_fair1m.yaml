@@ -64,7 +64,7 @@ loss:
     gsiou: 2.0
   weights:
     encoder_token: 2.0
-    encoder_intermediate_token_total: 1.0
+    encoder_intermediate_token: 1.0  # Per intermediate encoder layer; summed, not averaged.
     encoder_objectness: 1.0
     encoder_l1: 2.5
     encoder_gsiou: 1.0
@@ -90,8 +90,11 @@ optimizer:
   - 0.999
   eps: 1.0e-08
 scheduler:
+  type: cosine  # cosine (unchanged default) or step, for the selected phase.
   warmup_fraction: 0.05
-  min_lr_ratio: 0.01
+  min_lr_ratio: 0.01  # Cosine only.
+  step_drop_last_epochs: 10  # Step only; must be less than this phase's epochs.
+  step_gamma: 0.1  # Step only: one 10x LR reduction, then hold constant.
 training:
   device: cuda
   precision: bf16

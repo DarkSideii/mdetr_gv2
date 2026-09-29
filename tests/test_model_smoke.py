@@ -15,6 +15,7 @@ No training files, checkpoints or configurations are modified.
 
 import inspect
 
+import pytest
 import torch
 from torch import nn
 
@@ -84,7 +85,7 @@ class FakeDeformableAttention(nn.Module):
         return self.projection(query + value.mean(dim=1, keepdim=True))
 
 
-def _build_fake_model(monkeypatch):
+def _build_fake_model(monkeypatch, *, encoder_layers=3):
     import src.models.mdetr_gv2 as model_module
     import src.models.transformer.decoder as decoder_module
     import src.models.transformer.encoder as encoder_module
@@ -112,7 +113,7 @@ def _build_fake_model(monkeypatch):
         num_heads=4,
         num_feature_levels=3,
         neck_blocks=1,
-        encoder_layers=3,
+        encoder_layers=encoder_layers,
         decoder_layers=2,
         encoder_points=2,
         decoder_cross_points=2,
@@ -129,8 +130,10 @@ def _build_fake_model(monkeypatch):
     return model_module, model
 
 
-def test_encoder_pretraining_joint_training_and_metrics(monkeypatch):
-    model_module, model = _build_fake_model(monkeypatch)
+@pytest.mark.parametrize("encoder_layers", [3, 4, 6])
+def test_encoder_pretraining_joint_training_and_metrics(monkeypatch, encoder_layers):
+    torch.manual_seed(7)
+    model_module, model = _build_fake_model(monkeypatch, encoder_layers=encoder_layers)
     assert list(inspect.signature(model_module.MDETRGv2.forward).parameters) == [
         "self",
         "samples",
@@ -171,7 +174,21 @@ def test_encoder_pretraining_joint_training_and_metrics(monkeypatch):
     )
     assert torch.isfinite(encoder_losses["loss_total"])
     assert encoder_losses["loss_decoder_total"].item() == 0.0
+    assert len(encoder_outputs["encoder_grounding_aux"]) == encoder_layers - 1
+    expected_encoder = (
+        criterion.encoder_token_weight * encoder_losses["encoder_token"]
+        + criterion.encoder_intermediate_token_weight * sum(
+            encoder_losses[f"encoder_layer_{i}_token"] for i in range(encoder_layers - 1)
+        )
+        + criterion.encoder_objectness_weight * encoder_losses["encoder_objectness"]
+        + criterion.encoder_l1_weight * encoder_losses["encoder_l1"]
+        + criterion.encoder_gsiou_weight * encoder_losses["encoder_gsiou"]
+    )
+    torch.testing.assert_close(encoder_losses["loss_total"], expected_encoder)
     encoder_losses["loss_total"].backward()
+    for layer in model.encoder.layers:
+        grad = layer.grounding_fusion.visual_query.weight.grad
+        assert grad is not None and torch.isfinite(grad).all() and grad.abs().sum() > 0
     assert model.proposal_head.objectness.weight.grad is not None
     assert model.encoder.layers[0].grounding_fusion.visual_query.weight.grad is not None
     assert model.decoder.layers[0].self_attention.in_proj_weight.grad is None
@@ -182,7 +199,7 @@ def test_encoder_pretraining_joint_training_and_metrics(monkeypatch):
     assert outputs["pred_boxes"].shape == (2, 10, 4)
     assert outputs["pred_token_logits"].shape == (2, 10, 7)
     assert outputs["encoder_outputs"]["pred_token_logits"].shape[:2] == (2, 84)
-    assert len(outputs["encoder_grounding_aux"]) == 2
+    assert len(outputs["encoder_grounding_aux"]) == encoder_layers - 1
     assert len(outputs["aux_outputs"]) == 1
 
     losses = criterion(
@@ -191,6 +208,29 @@ def test_encoder_pretraining_joint_training_and_metrics(monkeypatch):
         loss_scales=LossScales(encoder=0.5, decoder=1.0),
     )
     assert torch.isfinite(losses["loss_total"])
+    expected_encoder = 0.5 * (
+        criterion.encoder_token_weight * losses["encoder_token"]
+        + criterion.encoder_intermediate_token_weight * sum(
+            losses[f"encoder_layer_{i}_token"] for i in range(encoder_layers - 1)
+        )
+        + criterion.encoder_objectness_weight * losses["encoder_objectness"]
+        + criterion.encoder_l1_weight * losses["encoder_l1"]
+        + criterion.encoder_gsiou_weight * losses["encoder_gsiou"]
+    )
+    expected_decoder = (
+        criterion.decoder_token_weight * losses["decoder_token"]
+        + criterion.decoder_l1_weight * losses["decoder_l1"]
+        + criterion.decoder_gsiou_weight * losses["decoder_gsiou"]
+    )
+    for i in range(len(outputs["aux_outputs"])):
+        expected_decoder = expected_decoder + criterion.decoder_auxiliary_weight * (
+            criterion.decoder_token_weight * losses[f"aux_{i}_token"]
+            + criterion.decoder_l1_weight * losses[f"aux_{i}_l1"]
+            + criterion.decoder_gsiou_weight * losses[f"aux_{i}_gsiou"]
+        )
+    torch.testing.assert_close(losses["loss_encoder_total"], expected_encoder)
+    torch.testing.assert_close(losses["loss_decoder_total"], expected_decoder)
+    torch.testing.assert_close(losses["loss_total"], expected_encoder + expected_decoder)
     losses["loss_total"].backward()
     assert model.encoder.layers[0].grounding_fusion.visual_query.weight.grad is not None
     assert model.decoder.layers[0].self_attention.in_proj_weight.grad is not None
@@ -402,3 +442,264 @@ def test_phase_checkpoints_cannot_cross_holdout_protocols(tmp_path):
     validation.role = "test"
     with pytest.raises(ValueError, match="not the test directory"):
         training_split_metadata(training, validation)
+
+
+# Scheduler regressions are CPU-only and require no dataset/fixture files.
+def _scheduler_test_optimizer():
+    return torch.optim.AdamW(
+        [
+            {"params": [nn.Parameter(torch.ones(1))], "lr": 1e-4,
+             "base_lr": 1e-4, "side": "encoder", "phase_scale": 1.0},
+            {"params": [nn.Parameter(torch.ones(1))], "lr": 2e-4,
+             "base_lr": 2e-4, "side": "decoder", "phase_scale": 1.0},
+        ], weight_decay=0.0,
+    )
+
+
+def test_scheduler_default_cosine_keeps_original_curve_and_legacy_state():
+    import math
+    from copy import deepcopy
+    from src.engine.optim import WarmupCosinePhaseScheduler
+
+    optimizer = _scheduler_test_optimizer()
+    scheduler = build_scheduler(optimizer, total_steps=20, warmup_steps=2, min_lr_ratio=0.01)
+    assert type(scheduler) is WarmupCosinePhaseScheduler
+    scheduler.set_phase_scales(encoder=0.25, decoder=0.0)
+    for count in range(24):
+        expected = ((count + 1) / 2 if count < 2 else
+                    0.01 + 0.99 * 0.5 * (1 + math.cos(math.pi * min(1, (count - 2) / 18))))
+        assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-4 * 0.25 * expected)
+        assert optimizer.param_groups[1]["lr"] == 0.0
+        optimizer.step()
+        scheduler.step()
+    legacy = deepcopy(scheduler.state_dict())
+    legacy.pop("type")
+    restored = build_scheduler(optimizer, total_steps=40, warmup_steps=4, min_lr_ratio=0.2)
+    restored.load_state_dict(legacy)
+    assert restored.total_steps == 20 and restored.warmup_steps == 2
+    assert restored.min_lr_ratio == 0.01 and restored.step_count == 24
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(1e-4 * 0.25 * 0.01)
+
+
+@pytest.mark.parametrize("steps_per_epoch", [1, 3, 91])
+def test_scheduler_step_warmup_hold_and_exact_final_ten_epochs(steps_per_epoch):
+    from src.engine.optim import WarmupStepPhaseScheduler
+
+    optimizer = _scheduler_test_optimizer()
+    scheduler = build_scheduler(
+        optimizer, total_steps=100 * steps_per_epoch, warmup_steps=5 * steps_per_epoch,
+        scheduler_type="step", steps_per_epoch=steps_per_epoch,
+        step_drop_last_epochs=10, step_gamma=0.1,
+    )
+    assert isinstance(scheduler, WarmupStepPhaseScheduler)
+    scheduler.set_phase_scales(encoder=0.25, decoder=0.0)
+    scales = []
+    for count in range(120 * steps_per_epoch):
+        scale = (min(1.0, (count + 1) / (5 * steps_per_epoch))
+                 if count < 90 * steps_per_epoch else 0.1)
+        scales.append(optimizer.param_groups[0]["lr"] / (1e-4 * 0.25))
+        assert scales[-1] == pytest.approx(scale)
+        assert optimizer.param_groups[1]["lr"] == 0.0
+        optimizer.step()
+        scheduler.step()
+    assert scales[90 * steps_per_epoch - 1] == pytest.approx(1.0)  # last update, epoch 90
+    assert scales[90 * steps_per_epoch] == pytest.approx(0.1)    # first update, epoch 91
+    assert scales[-1] == pytest.approx(0.1)  # No second drop, even after extending the run.
+
+
+@pytest.mark.parametrize("kind", ["cosine", "step"])
+@pytest.mark.parametrize("pause", [1, 10, 179, 180, 199, 205])
+def test_scheduler_resume_preserves_lr_before_at_and_after_drop(tmp_path, kind, pause):
+    optimizer = _scheduler_test_optimizer()
+    kwargs = dict(total_steps=200, warmup_steps=10, scheduler_type=kind,
+                  steps_per_epoch=2, step_drop_last_epochs=10, step_gamma=0.1)
+    scheduler = build_scheduler(optimizer, **kwargs)
+    scheduler.set_phase_scales(encoder=0.25, decoder=1.0)
+    for _ in range(pause):
+        optimizer.step()
+        scheduler.step()
+    path = tmp_path / "schedule.pt"
+    torch.save({"optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict()}, path)
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    restored_optimizer = _scheduler_test_optimizer()
+    # Deliberately different proposed horizon/gamma: a resume must retain the SAVED curve.
+    restored = build_scheduler(
+        restored_optimizer, total_steps=240, warmup_steps=12, scheduler_type=kind,
+        steps_per_epoch=2, step_drop_last_epochs=5, step_gamma=0.2,
+    )
+    restored_optimizer.load_state_dict(state["optimizer"])
+    restored.load_state_dict(state["scheduler"])
+    assert restored.total_steps == 200 and restored.warmup_steps == 10
+    for _ in range(pause, 230):
+        assert [g["lr"] for g in optimizer.param_groups] == [g["lr"] for g in restored_optimizer.param_groups]
+        optimizer.step()
+        scheduler.step()
+        restored_optimizer.step()
+        restored.step()
+    assert restored.state_dict() == scheduler.state_dict()
+
+
+def test_scheduler_rejects_cross_type_resume_and_changed_update_count():
+    optimizer = _scheduler_test_optimizer()
+    cosine = build_scheduler(optimizer, total_steps=200, warmup_steps=10)
+    step = build_scheduler(optimizer, total_steps=200, warmup_steps=10,
+                           scheduler_type="step", steps_per_epoch=2)
+    with pytest.raises(ValueError, match="non-cosine"):
+        cosine.load_state_dict(step.state_dict())
+    with pytest.raises(ValueError, match="non-step"):
+        step.load_state_dict(cosine.state_dict())
+    other_batching = build_scheduler(optimizer, total_steps=100, warmup_steps=5,
+                                    scheduler_type="step", steps_per_epoch=1)
+    with pytest.raises(ValueError, match="updates per epoch changed"):
+        other_batching.load_state_dict(step.state_dict())
+
+
+def test_scheduler_config_cli_defaults_and_invalid_settings():
+    from copy import deepcopy
+    from pathlib import Path
+    from src.config import ConfigError, load_config, validate_config
+
+    config = {"data": {"dataset_type": "dota", "image_size": 704}}
+    validate_config(config)  # Old YAML without a scheduler/type still means cosine.
+    for overrides in [
+        {"type": "unknown"}, {"warmup_fraction": -0.1}, {"warmup_fraction": float("nan")},
+        {"warmup_fraction": 1.0}, {"min_lr_ratio": 2.0}, {"step_gamma": 0.0},
+        {"step_gamma": 1.0}, {"step_gamma": float("inf")}, {"step_gamma": True},
+        {"step_drop_last_epochs": 0}, {"step_drop_last_epochs": 1.5},
+        {"step_drop_last_epochs": True},
+    ]:
+        bad = deepcopy(config)
+        bad["scheduler"] = overrides
+        with pytest.raises(ConfigError, match="scheduler"):
+            validate_config(bad)
+    path = Path(__file__).resolve().parents[1] / "configs" / "generic_dota.yaml"
+    actual = load_config(path, ["scheduler.type=step", "scheduler.step_drop_last_epochs=10",
+                               "scheduler.step_gamma=0.1", "training.phases.encoder_pretrain.epochs=100"])
+    assert actual["scheduler"]["type"] == "step"
+    assert actual["training"]["phases"]["decoder_handoff"]["epochs"] == 2
+    optimizer = _scheduler_test_optimizer()
+    # The phase-specific length check happens at construction, not for unrelated phases.
+    with pytest.raises(ValueError, match="selected phase"):
+        build_scheduler(optimizer, total_steps=10, warmup_steps=1,
+                        scheduler_type="step", steps_per_epoch=1, step_drop_last_epochs=10)
+    with pytest.raises(ValueError, match="warmup"):
+        build_scheduler(optimizer, total_steps=100, warmup_steps=95,
+                        scheduler_type="step", steps_per_epoch=1, step_drop_last_epochs=10)
+
+
+@pytest.mark.parametrize("kind", ["cosine", "step"])
+def test_scheduler_in_real_trainer_accumulation_and_resume(tmp_path, monkeypatch, kind):
+    """Real train() + AdamW + checkpoint path, with a tiny deterministic model/batch.
+
+    Three microbatches at accumulation=2 make two updates per epoch, including
+    the final partial accumulation. No dataset, CLIP, or MMCV is needed here.
+    """
+    import importlib
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from src.data.holdout import PROTOCOL
+    trainer = importlib.import_module("src.engine.trainer")
+
+    metadata = {"protocol": PROTOCOL, "fingerprint": "scheduler-only-test"}
+    class Loader:
+        def __init__(self, role):
+            self.dataset = SimpleNamespace(role=role, split_metadata=metadata)
+        def __len__(self):
+            return 3
+        def __iter__(self):
+            for _ in range(3):
+                yield torch.ones(1, 2), [], ["ship"]
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.encoder = nn.Linear(2, 1)
+            self.decoder = nn.Linear(1, 1)
+        def forward(self, samples, captions, encoder_only=False):
+            assert encoder_only
+            return self.encoder(samples)
+    class Criterion(nn.Module):
+        def forward(self, outputs, targets, **kwargs):
+            return {"loss_total": outputs.square().mean()}
+
+    config = {
+        "data": {"dataset_type": "dota", "image_size": 704},
+        "optimizer": {"lr_main": 0.01, "weight_decay": 0.0},
+        "scheduler": {"type": kind, "warmup_fraction": 0.25, "min_lr_ratio": 0.01,
+                      "step_drop_last_epochs": 1, "step_gamma": 0.1},
+        "training": {"device": "cpu", "precision": "fp32", "accumulation_steps": 2,
+                     "gradient_clip_norm": 1.0, "print_every": 1000,
+                     "phases": {"encoder_pretrain": {"epochs": 4}}},
+    }
+    monkeypatch.setattr(trainer, "validation_summary", lambda *a, **k: {
+        "val_loss": 0.0, "encoder_span_mass": 0.5, "encoder_coarse_iou": 0.5,
+        "seed_grounded_recall@300": 0.5,
+    })
+    traces = []
+    original_builder = trainer.build_optimizer
+    def record_optimizer(model, cfg):
+        optimizer = original_builder(model, cfg)
+        trace = []
+        traces.append(trace)
+        real_step = optimizer.step
+        def recorded_step(*args, **kwargs):
+            trace.append(optimizer.param_groups[0]["lr"])
+            return real_step(*args, **kwargs)
+        optimizer.step = recorded_step
+        return optimizer
+    monkeypatch.setattr(trainer, "build_optimizer", record_optimizer)
+    def run(directory, resume=None):
+        torch.manual_seed(12)
+        trainer.train(model=Model(), criterion=Criterion(), train_loader=Loader("train"),
+                      val_loader=Loader("val"), config=deepcopy(config),
+                      output_dir=directory, phase_name="encoder_pretrain", resume=resume)
+
+    run(tmp_path / "full")
+    expected = torch.load(tmp_path / "full/encoder_pretrain/checkpoint_last.pt", weights_only=True)
+    expected_lrs = traces[0]
+    assert len(expected_lrs) == 8
+    if kind == "step":
+        assert expected_lrs == pytest.approx([0.005, 0.01, 0.01, 0.01, 0.01, 0.01, 0.001, 0.001])
+        assert expected["scheduler"]["drop_step"] == 6
+
+    class Interrupted(Exception):
+        pass
+    real_save = torch.save
+    def stop_after_epoch_two(state, path, *args, **kwargs):
+        real_save(state, path, *args, **kwargs)
+        if str(path).endswith("checkpoint_last.pt") and state.get("phase_epoch") == 1:
+            raise Interrupted
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "save", stop_after_epoch_two)
+        with pytest.raises(Interrupted):
+            run(tmp_path / "resumed")
+    resume_path = tmp_path / "resumed/encoder_pretrain/checkpoint_last.pt"
+    if kind == "cosine":
+        legacy = torch.load(resume_path, weights_only=True)
+        legacy["scheduler"].pop("type")
+        real_save(legacy, resume_path)  # The actual trainer must accept old cosine checkpoints.
+    run(tmp_path / "resumed", resume=resume_path)
+    actual = torch.load(resume_path, weights_only=True)
+    assert traces[1] + traces[2] == expected_lrs
+    assert actual["scheduler"] == expected["scheduler"]
+    assert actual["global_step"] == expected["global_step"] == 8
+    for key in expected["model"]:
+        torch.testing.assert_close(actual["model"][key], expected["model"][key], rtol=0, atol=0)
+
+    config["scheduler"]["type"] = "step" if kind == "cosine" else "cosine"
+    with pytest.raises(ValueError, match="Cannot resume"):
+        run(tmp_path / "wrong_type", resume=resume_path)
+
+
+def test_scheduler_step_without_warmup_drops_only_once_with_plain_optimizer():
+    parameter = nn.Parameter(torch.ones(1))
+    optimizer = torch.optim.SGD([parameter], lr=0.1)
+    scheduler = build_scheduler(
+        optimizer, total_steps=6, warmup_steps=0, scheduler_type="step",
+        steps_per_epoch=2, step_drop_last_epochs=1, step_gamma=0.1,
+    )
+    used_lrs = []
+    for _ in range(10):
+        used_lrs.append(optimizer.param_groups[0]["lr"])
+        optimizer.step()
+        scheduler.step()
+    assert used_lrs == pytest.approx([0.1] * 4 + [0.01] * 6)
