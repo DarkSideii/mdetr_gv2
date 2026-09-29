@@ -59,13 +59,14 @@ CSPDarknet produces P3, P4, and P5 features. A visual-only top-down/bottom-up PA
 
 ### Text and encoder-side grounding
 
-CLIP supplies the full caption token sequence. CLIP is frozen by default, while its detector projection remains trainable; optional CLIP fine-tuning uses a separate learning rate.
+CLIP supplies token-level caption features for sequences up to 77 tokens. Special and padding tokens are masked from grounding. CLIP is frozen by default, while its detector projection remains trainable; optional CLIP fine-tuning uses a separate learning rate.
 
-Every encoder layer performs multi-scale deformable visual self-attention, then predicts a soft distribution over all valid caption token positions plus no-object. The token distribution forms a differentiable phrase representation:
+Every encoder layer performs multi-scale deformable visual self-attention, then predicts grounding logits over all valid caption token positions plus no-object. A soft distribution over the valid caption tokens forms a differentiable predicted phrase representation:
 
 ```text
-predicted_phrase = Σ token_probability × caption_token_embedding
+predicted_phrase = Σ token_probability × projected_caption_token_feature
 ```
+The predicted no-object probability separately attenuates the phrase-fusion gate.
 
 A gated residual injects that **predicted** phrase representation into the corresponding visual candidate. The next encoder layer therefore refines both the multimodal feature and its predicted phrase location. Ground-truth caption spans supervise these predictions only through the loss; they are never supplied to the model forward path.
 
@@ -80,6 +81,8 @@ coarse normalized cxcywh box
 ### Dynamic queries and decoder
 
 Candidates are ranked using objectness multiplied by predicted grounding confidence. The selected encoder features and coarse boxes become image-dependent decoder queries; no fixed learned query table is used.
+
+The default selector uses a maximum of 300 query slots, a minimum of 50 active queries, a score threshold of 0.05, and one diversity seed per predicted caption token before filling remaining slots from the global ranking. Query tensors are padded to the configured maximum, and inactive slots are masked during decoder processing.
 
 Each decoder layer uses:
 
@@ -105,7 +108,7 @@ The standard `sine_2d` fallback uses the official MMCV `MultiScaleDeformableAtte
 
 ## Matching and losses
 
-Dense encoder matching happens before dynamic top-k selection and uses grounding plus box geometry:
+Dense encoder matching is performed over all valid encoder candidates and uses grounding plus box geometry:
 
 ```text
 1.0 × token/span cost
@@ -113,8 +116,7 @@ Dense encoder matching happens before dynamic top-k selection and uses grounding
 2.0 × GSIoU cost
 ```
 
-These are provisional DETR-family starting weights. Objectness is intentionally excluded from Hungarian matching. Matching determines which dense encoder candidate corresponds to each GT object using predicted grounding and box geometry. After matching, matched candidates receive objectness target 1 and unmatched valid candidates receive target 0.
-
+Objectness is intentionally excluded from Hungarian matching.
 After dense matching:
 
 ```text
@@ -126,7 +128,7 @@ The base loss weights deliberately prioritize encoder grounding during its stand
 
 ```text
 encoder final token/span                2.0
-encoder intermediate token/span losses  1.0 total across all earlier layers
+encoder intermediate token/span         0.5 per earlier encoder layer
 encoder objectness                      1.0
 encoder coarse-box L1                   2.5
 encoder coarse-box GSIoU                1.0
@@ -134,8 +136,9 @@ decoder token/span                      1.0
 decoder L1                              5.0
 decoder GSIoU                           2.0
 ```
+`encoder_intermediate_token` is applied independently to every non-final encoder layer. With the default three-layer encoder, each of the two earlier layers receives a token/span loss weight of 0.5. These intermediate grounding losses are summed and are not averaged or divided by encoder depth.
 
-The intermediate encoder token/span weight is a fixed total budget divided across all encoder layers before the final layer. The encoder still receives coarse-box losses because its boxes initialize the dynamic decoder queries, but those localization weights are reduced so phrase-location learning remains the Phase 1 priority. L1 uses normalized `cxcywh`; GSIoU uses absolute 704-pixel box dimensions.
+The encoder still receives coarse-box losses because its boxes initialize the dynamic decoder queries, but those localization weights are reduced so phrase-location learning remains the Phase 1 priority. L1 uses normalized cxcywh; GSIoU uses absolute 704-pixel box dimensions.
 
 ## Configuration
 
@@ -380,8 +383,21 @@ python evaluate.py \
   --split test
 ```
 
-The detector forward path requires only images and captions. Dataset-specific
-category conversion remains outside the detector in evaluation/postprocessing.
+The detector forward path requires only images and captions. No dataset class
+list or ground-truth phrase spans are supplied to the detector.
+
+`postprocess_open_vocabulary()` returns each active decoder prediction with:
+
+- absolute `xyxy` box coordinates;
+- objectness;
+- grounding confidence;
+- combined detection score;
+- no-object probability;
+- the highest-scoring caption token and character offset;
+- scores for all valid caption tokens.
+
+`top_token_text` represents the highest-scoring individual token substring and
+should not be interpreted as an automatically reconstructed multi-token phrase.
 
 ## Phase metrics
 
@@ -392,8 +408,7 @@ useful for that phase.
 
 - `encoder_span_mass`: probability placed on the correct caption span;
 - `encoder_coarse_iou`: mean IoU of the encoder's initial boxes;
-- `seed_grounded_recall@300`: fraction of GT objects recovered in the top 300
-  encoder seeds with both correct grounding and IoU at the configured threshold.
+- `seed_grounded_recall@300`: fraction of GT objects recovered among the top 300 ranked dense encoder candidates with both correct grounding and IoU at the configured threshold.
 
 `Coarse` means the encoder's approximate box before decoder refinement. It is
 the reference box used to initialize a dynamic decoder query.
@@ -421,3 +436,7 @@ decoder recall in Phase 2, COCO AP in Phase 3, and COCO AP75 in Phase 4.
 ```bash
 python -m pytest -q
 ```
+
+The test suite includes CPU-friendly model smoke tests that replace the pretrained backbone, CLIP path, and deformable-attention implementation with test doubles. These tests validate model interfaces and training logic but do not by themselves validate the real MMCV CUDA path.
+
+
