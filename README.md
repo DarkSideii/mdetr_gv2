@@ -37,6 +37,36 @@ on the same side of the split to reduce overlap leakage.
 The physical `val/` directory is reserved for final testing and is not used for
 training-time validation.
 
+### LLM-as-a-judge
+
+`tools/llm_judge.py` reviews and corrects captions using annotated overlays and object classes/counts from matching annotation files. It saves a separate judged CSV without changing the original.
+
+Save your judging prompt in `prompts/caption_judge.txt`, requesting `{"captions": ["..."]}` in input order. Replace `YOUR_MODEL_ID` and the example paths; `--api-key` prompts privately.
+
+```bash
+python -m pip install openai tqdm
+
+# DOTA example
+python tools/llm_judge.py \
+  --api-key \
+  --model YOUR_MODEL_ID \
+  --prompt @prompts/caption_judge.txt \
+  --captions-csv /path/to/dota/train/dotav1.5_train_captions.csv \
+  --image-dir /path/to/dota/train/overlays \
+  --annotations-dir /path/to/dota/train/annotations \
+  --max-retries 3
+
+# FAIR1M example
+python tools/llm_judge.py \
+  --api-key \
+  --model YOUR_MODEL_ID \
+  --prompt @prompts/caption_judge.txt \
+  --captions-csv /path/to/fair1m/train/fair1m_train_captions.csv \
+  --image-dir /path/to/fair1m/train/overlays \
+  --annotations-dir /path/to/fair1m/train/labels \
+  --max-retries 3
+```
+
 ## Architecture
 
 ```text
@@ -404,21 +434,20 @@ should not be interpreted as an automatically reconstructed multi-token phrase.
 Each phase prints the training loss, internal-holdout validation loss, and only the metrics most
 useful for that phase.
 
-**Phase 1 — encoder pretraining** reports:
+**Phase 1 — encoder pretraining** trains encoder-side grounding, objectness, and coarse boxes with the decoder disabled. It reports:
 
 - `encoder_span_mass`: probability placed on the correct caption span;
-- `encoder_coarse_iou`: mean IoU of the encoder's initial boxes;
+- `encoder_coarse_iou`: mean IoU of dense encoder boxes matched to ground-truth objects;
 - `seed_grounded_recall@300`: fraction of GT objects recovered among the top 300 ranked dense encoder candidates with both correct grounding and IoU at the configured threshold.
 
-`Coarse` means the encoder's approximate box before decoder refinement. It is
-the reference box used to initialize a dynamic decoder query.
+`Coarse` means an encoder box before decoder refinement. Selected coarse boxes
+initialize dynamic decoder queries; the dense encoder average is not the selected-seed average.
 
-**Phase 2 — decoder handoff** reports:
+**Phase 2 — decoder handoff** keeps encoder-side modules frozen and trains the decoder to refine the selected encoder seeds. It reports:
 
-- `decoder_box_iou`: final mean box IoU after decoder refinement;
-- `decoder_box_iou_gain`: final IoU minus encoder-seed IoU;
-- `decoder_span_mass_gain`: final correct-span probability minus seed span
-  probability;
+- `decoder_box_iou`: mean IoU of matched final decoder boxes;
+- `decoder_box_iou_gain`: mean IoU improvement from each matched prediction's own selected encoder seed to its final box;
+- `decoder_span_mass_gain`: mean correct-span probability change from each matched prediction's own selected encoder seed to its final prediction;
 - `decoder_grounded_recall`: final recall requiring both correct grounding and
   sufficient box overlap.
 
@@ -438,5 +467,3 @@ python -m pytest -q
 ```
 
 The test suite includes CPU-friendly model smoke tests that replace the pretrained backbone, CLIP path, and deformable-attention implementation with test doubles. These tests validate model interfaces and training logic but do not by themselves validate the real MMCV CUDA path.
-
-

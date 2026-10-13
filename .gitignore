@@ -20,4 +20,4 @@ outputs/
 /configs/gv2_dota.yaml
 /configs/gv2_fair1m.yaml
 
-/outputs
+*.txt

@@ -68,13 +68,43 @@ def main() -> int:
     text_group.add_argument("--freeze-text-encoder", action="store_true")
     parser.add_argument("--lr-text-encoder", type=float, default=None)
 
+    # Optional on-disk supplement. No caption generation or second trainer.
+    parser.add_argument(
+        "--synthetic-root", default=None,
+        help="Approved dataset directory containing manifest.json, images/ and annotations/.",
+    )
+    parser.add_argument(
+        "--synthetic-captions", default=None,
+        help="Externally generated caption CSV; default: <synthetic-root>/captions.csv.",
+    )
+    parser.add_argument(
+        "--check-data-only", action="store_true",
+        help="Check loader construction and one batch, without building/training the model.",
+    )
+
     args = parser.parse_args()
     config = load_config(args.config, _append_explicit_overrides(args))
 
     if args.output_dir:
         config.setdefault("training", {})["output_dir"] = args.output_dir
+    if args.synthetic_root:
+        config.setdefault("data", {}).setdefault("synthetic", {})["root"] = args.synthetic_root
+    if args.synthetic_captions:
+        if not get(config, "data.synthetic.root"):
+            parser.error("--synthetic-captions requires --synthetic-root or data.synthetic.root.")
+        config.setdefault("data", {}).setdefault("synthetic", {})["captions"] = args.synthetic_captions
     seed_everything(int(get(config, "training.seed", 42)))
     train_loader, val_loader = build_dataloaders(config)
+
+    from src.data.synthetic import attach_synthetic_data
+    train_loader, val_loader = attach_synthetic_data(
+        config, train_loader, val_loader, phase_name=args.phase, resume=args.resume,
+    )
+    if args.check_data_only:
+        samples, targets, captions = next(iter(train_loader))
+        print(f"Data checks passed: {len(targets)} samples in first batch; no model constructed.")
+        return 0
+
     model = build_model(config)
     criterion = build_criterion(config)
     total, trainable = trainable_parameter_count(model)
