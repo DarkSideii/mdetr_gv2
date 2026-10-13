@@ -37,9 +37,9 @@ on the same side of the split to reduce overlap leakage.
 The physical `val/` directory is reserved for final testing and is not used for
 training-time validation.
 
-### LLM-as-a-judge
+### Optional Phase 3 caption judging
 
-`tools/llm_judge.py` reviews and corrects captions using annotated overlays and object classes/counts from matching annotation files. It saves a separate judged CSV without changing the original.
+For Phase 3, `tools/llm_judge.py` can review and correct captions using annotated overlays and object classes/counts from matching annotation files. It saves a separate judged CSV without changing the original.
 
 Save your judging prompt in `prompts/caption_judge.txt`, requesting `{"captions": ["..."]}` in input order. Replace `YOUR_MODEL_ID` and the example paths; `--api-key` prompts privately.
 
@@ -386,6 +386,8 @@ python -m pytest -q
 Each phase is run separately and uses its own epoch count, optimizer/scheduler
 run, checkpoints, and `metrics.csv`. Later phases automatically initialize from
 the previous phase's best checkpoint.
+
+LLM caption judging is optional for Phase 3 and runs separately from `train.py`.
 
 ```bash
 python train.py --config configs/gv2_fair1m.yaml --phase encoder_pretrain
