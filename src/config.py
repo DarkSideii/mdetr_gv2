@@ -195,7 +195,7 @@ def validate_config(config: dict[str, Any]) -> None:
 
     phase_defaults = {
         "encoder_pretrain": 200,
-        "decoder_handoff": 2,
+        "decoder_handoff": 30,
         "joint": 38,
         "localization": 10,
     }
@@ -256,11 +256,12 @@ def validate_config(config: dict[str, Any]) -> None:
         if value is not None and float(value) < 0:
             raise ConfigError(f"{key} must be non-negative.")
 
-    seed_topk = get(config, "training.metrics.seed_topk", [100, 200, 300])
+    seed_topk = get(config, "training.metrics.seed_topk", [100, 200, 300, 500])
     if (
         not isinstance(seed_topk, list)
         or not seed_topk
-        or any(int(value) < 1 for value in seed_topk)
+        or any(isinstance(value, bool) or not isinstance(value, int) or value < 1 for value in seed_topk)
+        or len(set(seed_topk)) != len(seed_topk)
     ):
         raise ConfigError("training.metrics.seed_topk must be a non-empty list of positive integers.")
     iou_threshold = float(get(config, "training.metrics.iou_threshold", 0.5))

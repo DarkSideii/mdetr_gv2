@@ -51,6 +51,7 @@ def main() -> int:
         default=None,
         help="Resume optimizer and scheduler state inside the selected phase.",
     )
+    parser.add_argument("--init-weights-only", default=None)
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
 
     parser.add_argument("--encoder-layers", type=int, default=None)
@@ -141,6 +142,7 @@ def main() -> int:
         phase_name=args.phase,
         resume=args.resume,
         init_checkpoint=args.init_checkpoint,
+        init_weights_only=args.init_weights_only,
     )
     return 0
 
