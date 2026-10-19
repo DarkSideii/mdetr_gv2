@@ -1,3 +1,6 @@
+"""Seed random generators, move target tensors, and count parameters. Share these utilities across
+training and evaluation.
+"""
 from __future__ import annotations
 
 import random

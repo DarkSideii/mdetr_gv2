@@ -1,18 +1,6 @@
-"""Small CPU smoke tests for the current MDETR-Gv2 training interfaces.
-
-Run from the repository root:
-    python -m pytest tests/test_model_smoke.py -v
-
-The assembled-model check uses the real visual PAN, encoder/decoder logic,
-grounding, query selection, losses and postprocessing, but replaces the
-pretrained backbone, CLIP text path and deformable-attention operator with
-small test doubles. It requires no dataset or checkpoint downloads and does
-not verify the real MMCV CUDA kernel or CLIP tokenizer.
-
-All replacements are scoped to the test by pytest's monkeypatch fixture.
-No training files, checkpoints or configurations are modified.
+"""Exercise phase control, model interfaces, schedules, and checkpoint handling on CPU. Test
+doubles replace pretrained components and compiled attention where needed.
 """
-
 import inspect
 
 import pytest
@@ -298,6 +286,8 @@ def test_phase_one_and_two_reports_are_high_level_only():
         "val_loss",
         "encoder_span_mass",
         "encoder_coarse_iou",
+        "seed_grounded_recall@100",
+        "seed_grounded_recall@200",
         "seed_grounded_recall@300",
     }
 
@@ -309,8 +299,6 @@ def test_phase_one_and_two_reports_are_high_level_only():
         "decoder_span_mass_gain",
         "decoder_grounded_recall",
     }
-
-
 
 
 def test_coco_accumulator_collects_caption_mapped_predictions():
@@ -440,7 +428,7 @@ def test_phase_checkpoints_cannot_cross_holdout_protocols(tmp_path):
     validation = SimpleNamespace(role="val", split_metadata=metadata)
     assert training_split_metadata(training, validation) == metadata
     validation.role = "test"
-    with pytest.raises(ValueError, match="not the test directory"):
+    with pytest.raises(ValueError, match="source-grouped real train/holdout"):
         training_split_metadata(training, validation)
 
 
@@ -576,7 +564,7 @@ def test_scheduler_config_cli_defaults_and_invalid_settings():
     actual = load_config(path, ["scheduler.type=step", "scheduler.step_drop_last_epochs=10",
                                "scheduler.step_gamma=0.1", "training.phases.encoder_pretrain.epochs=100"])
     assert actual["scheduler"]["type"] == "step"
-    assert actual["training"]["phases"]["decoder_handoff"]["epochs"] == 2
+    assert actual["training"]["phases"]["decoder_handoff"]["epochs"] == 30
     optimizer = _scheduler_test_optimizer()
     # The phase-specific length check happens at construction, not for unrelated phases.
     with pytest.raises(ValueError, match="selected phase"):
@@ -686,7 +674,7 @@ def test_scheduler_in_real_trainer_accumulation_and_resume(tmp_path, monkeypatch
         torch.testing.assert_close(actual["model"][key], expected["model"][key], rtol=0, atol=0)
 
     config["scheduler"]["type"] = "step" if kind == "cosine" else "cosine"
-    with pytest.raises(ValueError, match="Cannot resume"):
+    with pytest.raises(ValueError, match="scheduler type"):
         run(tmp_path / "wrong_type", resume=resume_path)
 
 
@@ -703,3 +691,74 @@ def test_scheduler_step_without_warmup_drops_only_once_with_plain_optimizer():
         optimizer.step()
         scheduler.step()
     assert used_lrs == pytest.approx([0.1] * 4 + [0.01] * 6)
+
+
+@pytest.mark.parametrize("cap", [5, 300, 500])
+@pytest.mark.parametrize("per_token", [0, 1, 3])
+def test_query_selection_retains_ranked_token_priority(cap, per_token):
+    from src.models.queries.dynamic_queries import DynamicQuerySelector
+
+    torch.manual_seed(31)
+    scores = (torch.rand(351) * 10).round() / 10
+    tokens = torch.randint(0, 11, (351,))
+    valid = torch.rand(351) > 0.1
+    indices = torch.nonzero(valid, as_tuple=False).flatten()
+    ranked = indices[torch.argsort(scores[indices], descending=True)]
+    expected = []
+    if per_token:
+        for token in dict.fromkeys(tokens[ranked].tolist()):
+            expected.extend(ranked[tokens[ranked] == token][:per_token].tolist())
+    expected = list(dict.fromkeys(expected + ranked.tolist()))[:cap]
+    active = min(len(expected), cap, max(3, int((scores[ranked] >= 0.4).sum())))
+    expected += [expected[-1]] * (cap - len(expected))
+    selector = DynamicQuerySelector(max_queries=cap, min_queries=3,
+                                    per_token_seed=per_token, score_threshold=0.4)
+    actual, count = selector._select_one(scores, tokens, valid)
+    assert actual.tolist() == expected
+    assert count == active
+
+
+def test_detection_recall_uses_global_budget_and_one_to_one_matching():
+    from src.engine.evaluator import detection_recalls
+
+    gt = {"annotations": [
+        {"image_id": 1, "category_id": 1, "bbox": [0, 0, 10, 10]},
+        {"image_id": 1, "category_id": 1, "bbox": [20, 20, 10, 10]},
+        {"image_id": 1, "category_id": 2, "bbox": [40, 40, 10, 10], "ignore": 1},
+    ]}
+    predictions = [dict(image_id=1, category_id=1, bbox=[0, 0, 10, 10], score=1.)
+                   for _ in range(100)]
+    predictions.append(dict(image_id=1, category_id=1, bbox=[20, 20, 10, 10], score=0.5))
+    actual = detection_recalls(gt, predictions)
+    assert actual == {"detection_recall@100": 0.5,
+                      "detection_recall@300": 1.0, "detection_recall@500": 1.0}
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_diagnostic_phrase_export_matches_evaluator(dtype):
+    from tools.diagnostic_testing import cache_score_mode, export_predictions, pack_stage
+
+    caption = "a small vehicle"
+    offsets = torch.tensor([[0, 0], [0, 1], [2, 7], [8, 15], [0, 0]])
+    valid = torch.tensor([False, True, True, True, False])
+    logits = torch.tensor([[-20, -4, 1.4, 1.1, -20, 0.9],
+                           [-20, -4, 0.4, 0.2, -20, 1.8]], dtype=dtype)
+    boxes = torch.tensor([[0.5, 0.5, 0.25, 0.25], [0.2, 0.2, 0.1, 0.1]], dtype=dtype)
+    target = {"image_id": torch.tensor(8), "file_name": "chip.png",
+              "boxes_abs": torch.tensor([[24., 24., 40., 40.]]),
+              "labels": torch.tensor([0]), "difficulty": torch.tensor([0]),
+              "phrase_spans": torch.tensor([[2, 15]])}
+    stage = pack_stage(boxes, logits, torch.tensor([-3., 3.], dtype=dtype),
+                       offsets, valid, caption, target, ("small vehicle",), 64,
+                       torch.arange(2))
+    acc = CocoHBBAccumulator(image_size=64, ontology_classes=("small vehicle",))
+    acc.update(outputs={"pred_boxes": boxes[None], "pred_token_logits": logits[None],
+                        "query_mask": torch.tensor([[True, True]]),
+                        "text_offsets": offsets[None], "valid_token_mask": valid[None]},
+               targets=[target], captions=[caption])
+    exported = export_predictions([{"image_id": 8, "stages": {"decoder": stage}}],
+                                  mode="phrase")
+    assert exported == acc.predictions
+    assert cache_score_mode({}) == "product"
+    assert cache_score_mode({"scoring": "phrase"}) == "phrase"
+    assert stage["phrase"][0] > stage["phrase"][1]

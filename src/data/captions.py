@@ -1,9 +1,13 @@
+"""Read caption alternatives and map object phrases to character spans. Preserve deterministic
+parsing across supported CSV layouts.
+"""
 from __future__ import annotations
 
 import csv
 import json
 import re
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
 
@@ -170,6 +174,7 @@ def _pluralize_last_word(words: list[str]) -> list[str]:
     return sorted(variants, key=len, reverse=True)
 
 
+@lru_cache(maxsize=512)
 def phrase_pattern(canonical_phrase: str) -> re.Pattern[str]:
     words = canonical_phrase.split()
     if not words:

@@ -1,3 +1,6 @@
+"""Construct datasets, transforms, models, and losses from configuration. Dataset ontologies stay
+outside the detector forward path.
+"""
 from __future__ import annotations
 
 from pathlib import Path

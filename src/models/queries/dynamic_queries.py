@@ -1,3 +1,6 @@
+"""Select image-dependent decoder seeds from dense encoder proposals. Preserve token diversity,
+score-based active counts, and padded-query masks without NMS.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -42,10 +45,15 @@ class DynamicQuerySelector(nn.Module):
         ranked = valid[torch.argsort(score[valid], descending=True)]
         chosen: list[int] = []
         seen: set[int] = set()
+        ranked_indices = ranked.tolist()
         if self.per_token_seed:
-            for token in dict.fromkeys(token_id[ranked].tolist()):
-                token_ranked = ranked[token_id[ranked] == token]
-                for index in token_ranked[:self.per_token_seed].tolist():
+            token_groups: dict[int, list[int]] = {}
+            for index, token in zip(ranked_indices, token_id[ranked].tolist()):
+                group = token_groups.setdefault(token, [])
+                if len(group) < self.per_token_seed:
+                    group.append(index)
+            for group in token_groups.values():
+                for index in group:
                     if index not in seen:
                         chosen.append(index)
                         seen.add(index)
@@ -53,7 +61,7 @@ class DynamicQuerySelector(nn.Module):
                         break
                 if len(chosen) >= self.max_queries:
                     break
-        for index in ranked.tolist():
+        for index in ranked_indices:
             if len(chosen) >= self.max_queries:
                 break
             if index not in seen:

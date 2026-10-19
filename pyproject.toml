@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "mdetr-gv2"
 version = "0.2.0"
 description = "Open-vocabulary MDETR-Gv2 for DOTA-v1.5 and FAIR1M phrase grounding."
+readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
   "torch==2.14.0",
@@ -24,11 +25,12 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "ruff>=0.6"]
+ops = ["mmcv>=2.1,<3"]
 build = ["setuptools>=77.0.3,<82", "wheel", "ninja", "psutil"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["src", "src.*"]
+include = ["src", "src.*", "tools", "tools.*"]
 exclude = ["mmcv", "mmcv.*", "tests", "tests.*"]
 namespaces = false
 

@@ -1,3 +1,6 @@
+"""Train independently configured encoder, decoder, joint, and localization phases. Record phase-
+specific metrics and split-compatible checkpoints.
+"""
 from __future__ import annotations
 
 import csv
@@ -342,7 +345,7 @@ def _phase_metric_lines(metrics, phase, topk_values) -> list[str]:
                   ("COCO HBB", coco_keys),
                   ("grounding safeguards", [*seed_keys, "decoder_span_mass"])]
     if phase.coco_eval:
-        groups.append(("final detections", ["detection_recall@300", "detection_recall@500"]))
+        groups.append(("final detections", ["detection_recall@100", "detection_recall@300", "detection_recall@500"]))
     return [line for label, keys in groups if (line := _metric_line(label, metrics, keys)) is not None]
 
 
@@ -481,6 +484,7 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
         model.train()
         criterion.train()
         _set_phase_trainability(model, phase, base_trainability)
+        trainable_parameters = [p for p in model.parameters() if p.requires_grad]
         epoch_start, running_loss = time.time(), 0.0
         for batch_index, (samples, targets, captions) in enumerate(train_loader):
             samples, targets = samples.to(device), move_targets_to_device(targets, device)
@@ -500,7 +504,7 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
             if (batch_index + 1) % accumulation == 0 or batch_index + 1 == len(train_loader):
                 if scaler.is_enabled():
                     scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], clip_norm)
+                torch.nn.utils.clip_grad_norm_(trainable_parameters, clip_norm)
                 if scaler.is_enabled():
                     scale = scaler.get_scale()
                     scaler.step(optimizer)

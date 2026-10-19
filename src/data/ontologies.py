@@ -1,3 +1,6 @@
+"""Define separate dataset class vocabularies and annotation directories. Export the same
+vocabularies for preprocessing and model evaluation.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -55,3 +58,9 @@ def get_ontology(name: str) -> Ontology:
     if key == "fair1m":
         return FAIR1M
     raise KeyError(f"Unknown ontology: {name}")
+
+
+HBB_CLASSES = {
+    ontology.name: frozenset(name.replace(" ", "-") for name in ontology.classes)
+    for ontology in (DOTA, FAIR1M)
+}

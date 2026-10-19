@@ -1,3 +1,6 @@
+"""Test rotary coordinate contracts and decoder attention interfaces. Skip the compiled-operator
+check when MMCV is unavailable.
+"""
 from __future__ import annotations
 
 import inspect

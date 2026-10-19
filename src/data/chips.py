@@ -1,25 +1,7 @@
 #!/usr/bin/env python3
-"""Create filtered 704-style image chips for MDETR-Gv2.
-
-The script recursively discovers source images and matching annotations inside a
-DOTA-v1.5 or FAIR1M dataset root, keeps only the hard-coded MDETR-Gv2 classes,
-creates overlapping square chips, clips/validates objects, and writes unified
-DOTA-style horizontal-box annotations.
-
-Examples
---------
-DOTA-v1.5:
-    python chips.py --dataset-location /data/DOTA-v1.5 \
-        --image-size 704 --dataset-type dota
-
-FAIR1M with 30% overlap:
-    python chips.py --dataset-location /data/FAIR1M \
-        --image-size 704 --dataset-type fair1m --overlap 0.30
-
-Dependencies:
-    pip install pillow tqdm
+"""Create overlapping chips from DOTA or FAIR1M source images. Filter ontology classes and write
+validated chip-local horizontal boxes with source provenance.
 """
-
 from __future__ import annotations
 
 import argparse
@@ -61,44 +43,16 @@ IMAGE_EXTENSIONS = {
     ".webp",
 }
 
-# Hard-coded object classes requested for MDETR-Gv2.
-DOTA_CLASSES = frozenset(
-    {
-        "plane",
-        "ship",
-        "small-vehicle",
-        "large-vehicle",
-        "storage-tank",
-        "helicopter",
-    }
-)
+# Keep direct-script and module invocation available.
+if __package__:
+    from .label_normalization import canonicalize_hbb_label as canonicalize_label
+    from .ontologies import HBB_CLASSES
+else:
+    from label_normalization import canonicalize_hbb_label as canonicalize_label
+    from ontologies import HBB_CLASSES
 
-FAIR1M_CLASSES = frozenset(
-    {
-        "dry-cargo-ship",
-        "liquid-cargo-ship",
-        "motorboat",
-        "small-car",
-        "van",
-        "dump-truck",
-        "cargo-truck",
-        "other-vehicle",
-        "bus",
-    }
-)
-
-LABEL_ALIASES = {
-    "motor-boat": "motorboat",
-    "smallcar": "small-car",
-    "cargotruck": "cargo-truck",
-    "dumptruck": "dump-truck",
-    "drycargoship": "dry-cargo-ship",
-    "liquidcargoship": "liquid-cargo-ship",
-    "smallvehicle": "small-vehicle",
-    "largevehicle": "large-vehicle",
-    "storagetank": "storage-tank",
-    "othervehicle": "other-vehicle",
-}
+DOTA_CLASSES = HBB_CLASSES["dota"]
+FAIR1M_CLASSES = HBB_CLASSES["fair1m"]
 
 EPSILON = 1e-8
 
@@ -146,15 +100,6 @@ class ParseIssue:
     raw_label: str
     reason: str
     details: str
-
-
-def canonicalize_label(label: str) -> str:
-    """Normalize dataset labels to the exact caption/training class spelling."""
-
-    normalized = label.strip().casefold().replace("_", "-")
-    normalized = re.sub(r"\s+", "-", normalized)
-    normalized = re.sub(r"-+", "-", normalized).strip("-")
-    return LABEL_ALIASES.get(normalized, normalized)
 
 
 def parse_dataset_type(value: str) -> str:
@@ -876,7 +821,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
         help="Output root. Default: a sibling named <dataset>_chips_<type>_<size>_ov<percent>.",
     )
 
-    # Box-quality thresholds. Defaults are deliberately lenient for DOTA-v1.5 tiny objects.
+    # Box-quality thresholds preserve small objects in either dataset.
     parser.add_argument(
         "--min-visible-ratio",
         type=float,

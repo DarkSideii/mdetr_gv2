@@ -1,3 +1,6 @@
+"""Build prediction MLPs and the dense encoder proposal head. Predict objectness and coarse
+reference boxes from encoder memory.
+"""
 from __future__ import annotations
 
 import math

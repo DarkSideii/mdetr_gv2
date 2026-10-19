@@ -1,3 +1,6 @@
+"""Build parameter-specific AdamW groups and phase-aware learning-rate schedules. Restore saved
+schedule state without restarting its learning-rate curve.
+"""
 from __future__ import annotations
 
 import math
@@ -170,7 +173,6 @@ class WarmupCosinePhaseScheduler:
         self.min_lr_ratio = float(state.get("min_lr_ratio", self.min_lr_ratio))
         self.step_count = int(state.get("step_count", 0))
         self.refresh()
-
 
 
 def _validate_step_schedule(

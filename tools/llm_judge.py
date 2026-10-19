@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+"""Judge and minimally edit captions using image overlays and annotation-derived class constraints.
+Validate responses, retry rejected captions, and checkpoint completed images.
+"""
 from __future__ import annotations
 
 import argparse
@@ -173,7 +176,6 @@ def resolve_overlays(root: Path, groups: dict) -> dict[str, Path]:
             raise ValueError(f"Expected exactly one overlay for {group['image']}, found {len(candidates)}")
         result[key] = candidates[0]
     return result
-
 
 
 def _number(value: str) -> bool:
@@ -417,7 +419,6 @@ def image_url(path: Path) -> str:
     if not expected:
         raise ValueError(f"Not a valid {mime} image: {path}")
     return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
-
 
 
 def plural_name(label: str) -> str:

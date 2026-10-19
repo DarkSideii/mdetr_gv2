@@ -1,3 +1,6 @@
+"""Wrap the official MMCV multiscale deformable-attention operator. Leave residual connections and
+dropout to the surrounding transformer layer.
+"""
 from __future__ import annotations
 
 import torch

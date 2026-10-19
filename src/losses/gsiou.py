@@ -1,3 +1,6 @@
+"""Compute pairwise and aligned scale-adaptive IoU losses. Use absolute pixel-space box sizes for
+the scale term.
+"""
 from __future__ import annotations
 
 import math

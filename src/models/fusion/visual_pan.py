@@ -1,3 +1,6 @@
+"""Fuse P3-P5 features with a visual-only top-down and bottom-up PAN neck. Caption conditioning
+occurs later in the encoder.
+"""
 from __future__ import annotations
 
 import torch

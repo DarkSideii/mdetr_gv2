@@ -1,3 +1,6 @@
+"""Test character-span mapping and caption selection across both datasets. Run additional real-data
+and CLIP checks when local resources are available.
+"""
 from __future__ import annotations
 
 import os
@@ -86,7 +89,6 @@ def test_target_span_map_matches_tokenizer_offsets_end_to_end():
     assert not actual[:, ~valid].any()
     assert actual.all(dim=1).logical_not().all()  # each phrase uses only part of the caption
     assert actual.any(dim=1).all()
-
 
 
 def _require_real_grounding_dataset(config_name: str):
@@ -184,7 +186,6 @@ def test_real_data_caption_selection_rebuilds_spans_and_token_slots(config_name,
 
     assert seen == list(record.captions)
     assert len(set(seen)) == 5
-
 
 
 def test_target_span_map_matches_real_clip_bpe_when_available(tmp_path):

@@ -1,3 +1,6 @@
+"""Convert horizontal boxes and compute pairwise overlap measures. Keep normalized regression
+coordinates distinct from pixel-space evaluation.
+"""
 from __future__ import annotations
 
 import torch

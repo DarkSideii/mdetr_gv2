@@ -1,3 +1,6 @@
+"""Assign predictions to targets with one-to-one Hungarian matching. Combine token, L1, and scale-
+adaptive IoU costs without objectness.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass

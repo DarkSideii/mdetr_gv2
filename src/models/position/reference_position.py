@@ -1,3 +1,6 @@
+"""Condition attention queries on reference coordinates and box sizes. Support reference RoPE and
+the additive sine-position alternative.
+"""
 from __future__ import annotations
 
 import math

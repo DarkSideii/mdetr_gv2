@@ -1,3 +1,6 @@
+"""Test differentiable predicted-phrase fusion and dense objectness supervision. Ensure inactive
+queries receive no supervision.
+"""
 from __future__ import annotations
 
 import inspect
@@ -73,3 +76,23 @@ def test_dense_objectness_is_supervised_before_selection_and_not_used_for_matchi
     assert "token_cost" in matcher_source
     assert "l1_cost" in matcher_source
     assert "gsiou_cost" in matcher_source
+
+
+def test_decoder_supervises_every_unmatched_active_query():
+    criterion = SetCriterion(_UnusedMatcher(), no_object_weight=0.1)
+    logits = torch.zeros(1, 8, 3, requires_grad=True)
+    outputs = {
+        "pred_token_logits": logits,
+        "query_mask": torch.tensor([[True] * 7 + [False]]),
+    }
+    targets = [torch.tensor([[True, False]])]
+    matches = [(torch.tensor([0]), torch.tensor([0]))]
+    actual = criterion._token_loss(outputs, targets, matches, decoder=True)
+    expected = (-logits.log_softmax(-1)[0, 0, 0]
+                - 0.1 * logits.log_softmax(-1)[0, 1:7, -1].sum()) / 1.6
+    torch.testing.assert_close(actual, expected)
+    actual.backward()
+    assert logits.grad[0, 0, 0] < 0
+    assert (logits.grad[0, 1:7, -1] < 0).all()
+    assert (logits.grad[0, 1:7, 0] > 0).all()
+    assert not logits.grad[0, 7].any()

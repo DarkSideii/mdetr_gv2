@@ -1,3 +1,6 @@
+"""Load annotated image chips and select one caption per sample. Build phrase spans and transform
+images together with their boxes.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -156,7 +159,7 @@ class GroundingChipDataset(Dataset):
         with Image.open(record.image_path) as opened:
             image = opened.convert("RGB")
         if image.size != (self.image_size, self.image_size):
-            raise ValueError(f"{record.image_path} is {image.size}, expected 704x704.")
+            raise ValueError(f"{record.image_path} is {image.size}, expected {self.image_size}x{self.image_size}.")
 
         boxes_abs, class_names, difficulty = parse_hbb_annotation(
             record.annotation_path,

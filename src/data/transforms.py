@@ -1,3 +1,6 @@
+"""Apply online image augmentation with synchronized horizontal-box transforms. Validation uses
+tensor conversion and normalization only.
+"""
 from __future__ import annotations
 
 import random

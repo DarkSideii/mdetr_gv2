@@ -1,3 +1,6 @@
+"""Predict caption-token relevance and fuse the predicted phrase into visual features. Gate fusion
+with foreground probability and mask inactive queries.
+"""
 from __future__ import annotations
 
 import math

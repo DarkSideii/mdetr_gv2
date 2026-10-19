@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+"""Generate geometrically validated horizontal-box Copy-Paste composites. Record donor provenance
+and retain the explicit candidate review and approval workflow.
+"""
 from __future__ import annotations
 
 import argparse

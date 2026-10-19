@@ -1,45 +1,19 @@
 #!/usr/bin/env python3
-"""Create labeled HBB overlay images from chips produced by chips.py.
-
-The chip labels are expected to be DOTA-style text lines:
-    x1 y1 x2 y2 x3 y3 x4 y4 class_name difficulty
-
-`chips.py` already converts/clips source oriented polygons to chip-local horizontal
-bounding boxes (HBBs). This script DOES NOT recompute geometry from the original
-large image; it validates those chip-local coordinates and draws them on the chip.
-
-Preferred input is the root produced by chips.py because its manifest.csv records
-exact image/annotation pairs. A manifest-free fallback also supports either:
-
-    ROOT/images/train/*.png       ROOT/labels/train/*.txt
-    ROOT/images/val/*.png         ROOT/labels/val/*.txt
-
-or:
-
-    ROOT/train/images/*.png       ROOT/train/labels/*.txt
-    ROOT/val/images/*.png         ROOT/val/labels/*.txt
-
-Usage:
-    python overlay.py --dataset-location /data/DOTA_chips
-    python overlay.py --dataset-location /data/FAIR1M_chips --no-show-coordinates
-
-Dependencies:
-    pip install pillow tqdm
+"""Draw validated chip-local horizontal boxes and labels for annotation review. Discover image-
+label pairs from a manifest or supported folder layouts.
 """
-
 from __future__ import annotations
 
 import argparse
 import csv
 import hashlib
 import math
-import re
 import shutil
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, List, Tuple
 
 from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 
@@ -54,46 +28,17 @@ Image.MAX_IMAGE_PIXELS = None
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 
-# Same MDETR-Gv2 class set used by chips.py.
-DOTA_CLASSES = frozenset(
-    {
-        "plane",
-        "ship",
-        "small-vehicle",
-        "large-vehicle",
-        "storage-tank",
-        "helicopter",
-    }
-)
+# Keep direct-script and module invocation available.
+if __package__:
+    from .label_normalization import canonicalize_hbb_label as canonicalize_label
+    from .ontologies import HBB_CLASSES
+else:
+    from label_normalization import canonicalize_hbb_label as canonicalize_label
+    from ontologies import HBB_CLASSES
 
-FAIR1M_CLASSES = frozenset(
-    {
-        "dry-cargo-ship",
-        "liquid-cargo-ship",
-        "motorboat",
-        "small-car",
-        "van",
-        "dump-truck",
-        "cargo-truck",
-        "other-vehicle",
-        "bus",
-    }
-)
-
+DOTA_CLASSES = HBB_CLASSES["dota"]
+FAIR1M_CLASSES = HBB_CLASSES["fair1m"]
 ALL_CLASSES = DOTA_CLASSES | FAIR1M_CLASSES
-
-LABEL_ALIASES = {
-    "motor-boat": "motorboat",
-    "smallcar": "small-car",
-    "cargotruck": "cargo-truck",
-    "dumptruck": "dump-truck",
-    "drycargoship": "dry-cargo-ship",
-    "liquidcargoship": "liquid-cargo-ship",
-    "smallvehicle": "small-vehicle",
-    "largevehicle": "large-vehicle",
-    "storagetank": "storage-tank",
-    "othervehicle": "other-vehicle",
-}
 
 
 @dataclass(frozen=True)
@@ -111,13 +56,6 @@ class Pair:
     image: Path
     annotation: Path
     split: str
-
-
-def canonicalize_label(label: str) -> str:
-    normalized = label.strip().casefold().replace("_", "-")
-    normalized = re.sub(r"\s+", "-", normalized)
-    normalized = re.sub(r"-+", "-", normalized).strip("-")
-    return LABEL_ALIASES.get(normalized, normalized)
 
 
 def infer_split(path: Path, root: Path) -> str:
@@ -446,7 +384,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--strict-classes",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Only accept the hard-coded MDETR-Gv2 classes. Default: enabled.",
+        help="Only accept classes from the configured dataset ontologies. Default: enabled.",
     )
     parser.add_argument("--font-size", type=int, default=14)
     parser.add_argument("--line-width", type=int, default=2)

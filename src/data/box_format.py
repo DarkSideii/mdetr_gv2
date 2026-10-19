@@ -1,3 +1,6 @@
+"""Parse validated horizontal-box annotations and convert box coordinates. Normalize labels against
+the active ontology.
+"""
 from __future__ import annotations
 
 import math

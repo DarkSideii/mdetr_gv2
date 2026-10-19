@@ -1,3 +1,6 @@
+"""Convert ground-truth character spans to valid caption-token masks. Reject spans that disappear
+during tokenization or truncation.
+"""
 from __future__ import annotations
 
 from typing import Any

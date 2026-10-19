@@ -1,3 +1,6 @@
+"""Normalize dataset class spellings and validate ontology membership. Preserve the hyphenated
+convention used by preprocessing tools.
+"""
 from __future__ import annotations
 
 import re
@@ -41,3 +44,17 @@ def validate_label(label: str, allowed_classes: Iterable[str]) -> str:
     if normalized not in allowed:
         raise ValueError(f"Unknown class '{label}' after normalization to '{normalized}'.")
     return normalized
+
+
+HBB_LABEL_ALIASES = {
+    key.replace(" ", "-"): value.replace(" ", "-")
+    for key, value in ALIASES.items()
+}
+
+
+def canonicalize_hbb_label(label: str) -> str:
+    """Preserve preprocessing's hyphenated spelling and accepted aliases."""
+    normalized = label.strip().casefold().replace("_", "-")
+    normalized = re.sub(r"\s+", "-", normalized)
+    normalized = re.sub(r"-+", "-", normalized).strip("-")
+    return HBB_LABEL_ALIASES.get(normalized, normalized)

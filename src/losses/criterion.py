@@ -1,3 +1,6 @@
+"""Compute matched grounding and box losses for encoder and decoder outputs. Mine encoder hard
+negatives and supervise every unmatched active decoder query.
+"""
 from __future__ import annotations
 
 import math
@@ -139,14 +142,13 @@ class SetCriterion(nn.Module):
 
     def _compute_set_losses(
         self, outputs: dict[str, torch.Tensor], targets: list[dict[str, Any]],
-        token_targets: list[torch.Tensor], prefix: str, *, include_token_loss: bool,
+        token_targets: list[torch.Tensor], prefix: str, *,
         decoder: bool = False,
     ) -> tuple[dict[str, torch.Tensor], list[tuple[torch.Tensor, torch.Tensor]]]:
         indices = self.matcher(outputs, targets, token_targets)
         l1, gsiou = self._box_losses(outputs, targets, indices)
         losses = {f"{prefix}l1": l1, f"{prefix}gsiou": gsiou}
-        if include_token_loss:
-            losses[f"{prefix}token"] = self._token_loss(outputs, token_targets, indices, decoder=decoder)
+        losses[f"{prefix}token"] = self._token_loss(outputs, token_targets, indices, decoder=decoder)
         return losses, indices
 
     def _objectness_loss(
@@ -186,7 +188,7 @@ class SetCriterion(nn.Module):
         if scales.encoder > 0:
             encoder = outputs["encoder_outputs"]
             encoder_losses, indices = self._compute_set_losses(
-                encoder, targets, token_targets, "encoder_", include_token_loss=True,
+                encoder, targets, token_targets, "encoder_",
             )
             losses.update(encoder_losses)
             matches["encoder"] = indices
@@ -206,7 +208,7 @@ class SetCriterion(nn.Module):
             if not all(k in outputs for k in ("pred_boxes", "pred_token_logits", "query_mask")):
                 raise ValueError("Decoder losses were requested from encoder-only outputs.")
             decoder_losses, indices = self._compute_set_losses(
-                outputs, targets, token_targets, "decoder_", include_token_loss=True, decoder=True,
+                outputs, targets, token_targets, "decoder_", decoder=True,
             )
             losses.update(decoder_losses)
             matches["decoder"] = indices
@@ -218,7 +220,7 @@ class SetCriterion(nn.Module):
             for index, auxiliary in enumerate(outputs.get("aux_outputs", [])):
                 prefix = f"aux_{index}_"
                 auxiliary_losses, _ = self._compute_set_losses(
-                    auxiliary, targets, token_targets, prefix, include_token_loss=True, decoder=True,
+                    auxiliary, targets, token_targets, prefix, decoder=True,
                 )
                 losses.update(auxiliary_losses)
                 decoder_total = decoder_total + scales.decoder * scales.auxiliary * self.decoder_auxiliary_weight * (

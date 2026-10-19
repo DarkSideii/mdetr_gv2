@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+"""Run one training phase with validated configuration and split-compatible checkpoints. Optional
+synthetic images supplement training without replacing real validation.
+"""
 from __future__ import annotations
 
 import argparse
@@ -51,7 +54,6 @@ def main() -> int:
         default=None,
         help="Resume optimizer and scheduler state inside the selected phase.",
     )
-    parser.add_argument("--init-weights-only", default=None)
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
 
     parser.add_argument("--encoder-layers", type=int, default=None)
@@ -72,7 +74,7 @@ def main() -> int:
     # Optional on-disk supplement. No caption generation or second trainer.
     parser.add_argument(
         "--synthetic-root", default=None,
-        help="Approved dataset directory containing manifest.json, images/ and annotations/.",
+        help="Approved Copy-Paste directory containing images/ and annotations/.",
     )
     parser.add_argument(
         "--synthetic-captions", default=None,
@@ -102,7 +104,7 @@ def main() -> int:
         config, train_loader, val_loader, phase_name=args.phase, resume=args.resume,
     )
     if args.check_data_only:
-        samples, targets, captions = next(iter(train_loader))
+        _, targets, _ = next(iter(train_loader))
         print(f"Data checks passed: {len(targets)} samples in first batch; no model constructed.")
         return 0
 
@@ -142,7 +144,6 @@ def main() -> int:
         phase_name=args.phase,
         resume=args.resume,
         init_checkpoint=args.init_checkpoint,
-        init_weights_only=args.init_weights_only,
     )
     return 0
 

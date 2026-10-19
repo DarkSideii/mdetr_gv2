@@ -1,4 +1,6 @@
-"""Fixed proportional holdout of whole source/duplicate groups from train/ only."""
+"""Create a proportional holdout of intact source and duplicate groups. Require each selected class
+on both sides and persist split provenance for checkpoint checks.
+"""
 from __future__ import annotations
 
 import csv

@@ -1,3 +1,6 @@
+"""Encode caption tokens with CLIP and project them into detector features. Preserve token offsets
+and optional text-tower freezing.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass

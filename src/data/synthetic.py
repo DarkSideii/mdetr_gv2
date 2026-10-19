@@ -1,4 +1,6 @@
-"""Attach folder-based synthetic training data without changing the real validation holdout."""
+"""Attach Copy-Paste and oversampled folders to the real training loader. Reuse training
+augmentations while preserving the real validation split.
+"""
 from __future__ import annotations
 
 import hashlib

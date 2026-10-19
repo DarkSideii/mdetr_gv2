@@ -1,3 +1,6 @@
+"""Decode open-vocabulary predictions using decoder token confidence.
+Encoder objectness is retained for diagnostics but excluded from final scoring.
+"""
 from __future__ import annotations
 
 from typing import Any
@@ -40,24 +43,26 @@ def postprocess_open_vocabulary(
             0.0,
         )
         grounding_confidence, top_token = token_probability.max(dim=-1)
-        scores = objectness[batch_index] * grounding_confidence
+        scores = grounding_confidence
 
         predictions: list[dict[str, Any]] = []
         active_queries = torch.nonzero(query_mask[batch_index], as_tuple=False).flatten()
+        valid_indices = torch.nonzero(valid_tokens, as_tuple=False).flatten().tolist()
+        token_offsets = offsets[batch_index].tolist()
         for query_index in active_queries.tolist():
             score = float(scores[query_index].item())
             if score < score_threshold:
                 continue
 
             token_index = int(top_token[query_index].item())
-            start, end = offsets[batch_index, token_index].tolist()
+            start, end = token_offsets[token_index]
             token_entries = [
                 {
                     "token_index": int(index),
-                    "character_span": tuple(int(value) for value in offsets[batch_index, index].tolist()),
+                    "character_span": tuple(int(value) for value in token_offsets[index]),
                     "score": float(token_probability[query_index, index].item()),
                 }
-                for index in torch.nonzero(valid_tokens, as_tuple=False).flatten().tolist()
+                for index in valid_indices
             ]
             predictions.append(
                 {

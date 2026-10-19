@@ -1,3 +1,6 @@
+"""Load YAML configuration and typed command-line overrides. Validate the supported architecture,
+training, and data contracts.
+"""
 from __future__ import annotations
 
 import ast

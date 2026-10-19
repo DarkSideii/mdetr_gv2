@@ -1,3 +1,6 @@
+"""Test caption parsing, label normalization, split provenance, and loss contracts. Use portable
+fixtures plus optional local-dataset checks.
+"""
 from __future__ import annotations
 
 import csv
@@ -182,7 +185,9 @@ def _split_fixture(tmp_path, dataset_type="dota"):
 
     root = tmp_path / "data"
     annotation_dir = "annotations" if dataset_type == "dota" else "labels"
-    label = "ship" if dataset_type == "dota" else "motorboat"
+    from src.data.ontologies import get_ontology
+    classes = get_ontology(dataset_type).classes
+    label = " and ".join(classes)
     images = root / "train" / "images"
     annotations = root / "train" / annotation_dir
     images.mkdir(parents=True)
@@ -196,7 +201,7 @@ def _split_fixture(tmp_path, dataset_type="dota"):
                 stem = f"P{source:04d}_{chip}" if dataset_type == "dota" else f"t_{source}_{chip}"
                 Image.new("RGB", (16, 16), (source * 20, chip * 30, 20)).save(images / f"{stem}.png")
                 (annotations / f"{stem}.txt").write_text(
-                    f"2 2 8 2 8 8 2 8 {label} 0\n", encoding="utf-8"
+                    "".join(f"2 2 8 2 8 8 2 8 {name} 0\n" for name in classes), encoding="utf-8"
                 )
                 alternatives = [f"A {label} is visible.", f"The {label} is here.",
                                 f"Near the shore is a {label}.", f"A {label} rests on the water.",
@@ -246,9 +251,9 @@ def test_holdout_groups_captions_and_transforms_without_reading_test(tmp_path, d
     next_image, next_target = validation[0]
     assert torch.equal(first_image, next_image)
     assert first_target["caption"] == next_target["caption"] == validation.records[0].captions[0]
-    assert torch.equal(first_target["boxes_abs"], torch.tensor([[2., 2., 8., 8.]]))
+    assert torch.equal(first_target["boxes_abs"], torch.tensor([[2., 2., 8., 8.]]).repeat(len(validation.ontology.classes), 1))
     _, augmented = training[0]
-    assert torch.equal(augmented["boxes_abs"], torch.tensor([[7., 2., 13., 8.]]))
+    assert torch.equal(augmented["boxes_abs"], torch.tensor([[7., 2., 13., 8.]]).repeat(len(training.ontology.classes), 1))
     training._epoch.fill_(9)
     assert training.epoch == 9
     # Verify that random selection draws an index over all five alternatives.
@@ -300,7 +305,7 @@ def test_holdout_groups_captions_and_transforms_without_reading_test(tmp_path, d
     assert [r.image_path for r in validation.records] == [r.image_path for r in val2.dataset.records]
     build_dataloaders(config)  # reuse the saved split rather than silently reshuffling
     config["data"]["holdout"] = {"seed": 123}
-    with pytest.raises(ValueError, match="saved training holdout differs"):
+    with pytest.raises(ValueError, match="[Ss]aved split differs"):
         build_dataloaders(config)
 
 
@@ -324,7 +329,7 @@ def test_duplicate_pixels_stay_together_and_changed_inventory_is_rejected(tmp_pa
     # Even edits to labels/captions change the checkpoint/manifest fingerprint.
     annotation = Path(config["data"]["root"]) / "train" / "annotations" / "P0000_1.txt"
     annotation.write_text("3 3 8 3 8 8 3 8 ship 0\n")
-    with pytest.raises(ValueError, match="saved training holdout differs"):
+    with pytest.raises(ValueError, match="[Ss]aved split differs"):
         build_dataloaders(config)
 
 
@@ -343,7 +348,8 @@ def test_source_manifest_override_unknown_names_and_atomic_group_sizes(tmp_path)
         image = tmp_path / f"opaque_{i}.png"
         label = tmp_path / f"opaque_{i}.txt"
         Image.new("RGB", (2, 2), (i, 20, 30)).save(image)
-        label.write_text("0 0 1 0 1 1 0 1 ship 0\n")
+        from src.data.ontologies import get_ontology
+        label.write_text("".join(f"0 0 1 0 1 1 0 1 {c} 0\n" for c in get_ontology("dota").classes))
         records.append(Record(image, label, ("A ship.",), i))
     manifest = tmp_path / "manifest.csv"
     manifest.write_text("image,source_image\n" + "".join(
@@ -409,7 +415,7 @@ def test_final_test_is_explicit_disjoint_and_does_not_need_training_images(tmp_p
         test.dataset.set_epoch(epoch)
         assert test.dataset[0][1]["caption"] == first_caption
     copyfile(training.dataset.records[0].image_path, image)
-    with pytest.raises(ValueError, match="duplicates an image"):
+    with pytest.raises(ValueError, match="duplicates"):
         build_evaluation_loader(config, split="test", training_split=metadata)
     Image.new("RGB", (16, 16), (255, 250, 200)).save(image)
     from copy import deepcopy
@@ -444,7 +450,7 @@ def test_caption_fix_keeps_membership_but_invalidates_old_caption_fingerprint(tm
     )
     assert (old_train, old_val) == (new_train, new_val)
     assert old_meta["fingerprint"] != new_meta["fingerprint"]
-    with pytest.raises(ValueError, match="saved training holdout differs"):
+    with pytest.raises(ValueError, match="[Ss]aved split differs"):
         partition_training_records(dataset.records, manifest_path=old_path, **kwargs)
     with pytest.raises(ValueError, match="Checkpoint and current train/validation split differ"):
         check_checkpoint_split({"data_split": old_meta}, new_meta)
@@ -473,7 +479,7 @@ def test_encoder_auxiliary_weight_config_and_legacy_key_rejection():
         old = deepcopy(config)
         old["loss"]["weights"]["encoder_intermediate_token_total"] = 1.0
         for check in (validate_config, build_criterion):
-            with pytest.raises(ConfigError, match="encoder_intermediate_token_total is obsolete"):
+            with pytest.raises(ConfigError, match="encoder_intermediate_token"):
                 check(old)
         with pytest.raises(ConfigError, match="encoder_intermediate_token.*non-negative"):
             load_config(path, ["loss.weights.encoder_intermediate_token=-0.1"])
@@ -537,3 +543,67 @@ def test_encoder_auxiliary_token_losses_and_gradients_are_per_layer(encoder_laye
             expected_gradient[0, 0, 1] -= 1.0
             expected_gradient *= phase_scale * coefficient
             torch.testing.assert_close(gradient, expected_gradient)
+
+
+@pytest.mark.parametrize("dataset_type", ["dota", "fair1m"])
+def test_preprocessing_uses_shared_ontology_and_label_spelling(dataset_type):
+    from src.data import chips, overlay
+    from src.data.ontologies import HBB_CLASSES, get_ontology
+
+    expected = {label.replace(" ", "-") for label in get_ontology(dataset_type).classes}
+    assert HBB_CLASSES[dataset_type] == expected
+    assert getattr(chips, dataset_type.upper() + "_CLASSES") == expected
+    assert getattr(overlay, dataset_type.upper() + "_CLASSES") == expected
+    for label in expected:
+        spelling = "  " + label.upper().replace("-", "__") + "  "
+        assert chips.canonicalize_label(spelling) == overlay.canonicalize_label(spelling) == label
+
+
+@pytest.mark.parametrize("dataset_type", ["dota", "fair1m"])
+def test_synthetic_sources_share_online_training_transforms(tmp_path, dataset_type, monkeypatch):
+    from PIL import Image
+    from src.build import build_dataloaders
+    from src.data.synthetic import attach_synthetic_data
+
+    config = _split_fixture(tmp_path, dataset_type)
+    training, validation = build_dataloaders(config)
+    parent = training.dataset.records[0]
+    for kind, name, color in (("cp", "composite.png", (250, 12, 88)),
+                              ("os", parent.image_path.name, (251, 13, 89))):
+        root = tmp_path / kind
+        (root / "images").mkdir(parents=True)
+        (root / "annotations").mkdir()
+        Image.new("RGB", (16, 16), color).save(root / "images" / name)
+        (root / "annotations" / (Path(name).stem + ".txt")).write_bytes(
+            parent.annotation_path.read_bytes())
+    captions = tmp_path / "cp" / "captions.csv"
+    with captions.open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["image", "caption"])
+        writer.writerow(["composite.png", parent.captions[0]])
+    config["data"]["synthetic"] = {"root": str(tmp_path / "cp"),
+                                   "oversample_root": str(tmp_path / "os")}
+    combined, actual_validation = attach_synthetic_data(
+        config, training, validation, phase_name="joint")
+    assert actual_validation is validation
+    assert not actual_validation.dataset.transforms.train
+    assert len(combined.dataset.datasets) == 3
+    for dataset in combined.dataset.datasets:
+        assert dataset.transforms.train
+        assert dataset.transforms == training.dataset.transforms
+    assert combined.dataset.datasets[-1].records[0].captions == parent.captions
+    _, target = combined.dataset.datasets[-1][0]
+    assert torch.equal(target["boxes_abs"], torch.tensor([[7., 2., 13., 8.]]).repeat(
+        len(training.dataset.ontology.classes), 1))
+
+    from types import SimpleNamespace
+    from tools import diagnostic_testing as diagnostic
+
+    monkeypatch.setattr(diagnostic, "load_inputs", lambda args, out: (
+        {}, config, training, validation, {"test_fixture": True}))
+    args = SimpleNamespace(out=tmp_path / "previews", seed=42, count=1, repeats=1,
+                           synthetic_root=tmp_path / "cp", synthetic_captions=captions,
+                           oversample_root=tmp_path / "os")
+    diagnostic.cmd_samples(args)
+    assert (args.out / "samples.csv").is_file()
+    assert len(list(args.out.glob("oversample_*.jpg"))) == 1

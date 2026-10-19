@@ -1,3 +1,6 @@
+"""Refine dynamic reference boxes and phrase grounding through decoder layers. Combine query self-
+attention with deformable image cross-attention.
+"""
 from __future__ import annotations
 
 from copy import deepcopy

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Isolated MDETR-Gv2 evaluation, data, and training diagnostics."""
+"""Inspect evaluator behavior, cached predictions, and augmented training samples. Optional
+isolated training probes test memorization and synthetic-data effects.
+"""
 from __future__ import annotations
 
 import argparse
@@ -27,7 +29,7 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 CACHE_VERSION = 1
-KS = (100, 300)
+KS = (100, 300, 500)
 
 
 def get(mapping: dict, path: str, default=None):
@@ -361,6 +363,11 @@ def load_inputs(args, out: Path):
     if out.is_relative_to(real_root) or out.is_relative_to(training_root):
         raise ValueError('Diagnostic output must be outside the real dataset and original training output.')
     config.setdefault('training', {}).update(output_dir=str(out / 'loader_state'), workers=0)
+    saved_split = training_root / 'train_val_split.json'
+    if saved_split.is_file():
+        destination = out / 'loader_state' / 'train_val_split.json'
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(saved_split, destination)
     train_loader, val_loader = build_dataloaders(config)
     check_checkpoint_split(cp, val_loader.dataset.split_metadata)
     if val_loader.dataset.role != 'val' or val_loader.dataset.transforms.train:
@@ -454,7 +461,7 @@ def pack_stage(boxes, logits, objectness, offsets, valid, caption, target, class
     from src.losses.box_ops import normalized_cxcywh_to_absolute_xyxy
     if not torch.isfinite(boxes).all() or not torch.isfinite(objectness).all():
         raise ValueError('Non-finite model boxes/objectness.')
-    probabilities = logits.softmax(-1)
+    probabilities = logits.float().softmax(-1)
     if not torch.isfinite(probabilities).all():
         raise ValueError('Non-finite token probabilities.')
     masks = build_caption_class_token_masks(caption, classes, offsets, valid)
@@ -465,7 +472,7 @@ def pack_stage(boxes, logits, objectness, offsets, valid, caption, target, class
     labels = labels.masked_fill(phrase < 0, -1)
     raw = normalized_cxcywh_to_absolute_xyxy(boxes, size)
     masked = logits[:, :-1].masked_fill(~valid[None, :], torch.finfo(logits.dtype).min)
-    masked_p = torch.cat((masked, logits[:, -1:]), -1).softmax(-1)
+    masked_p = torch.cat((masked, logits[:, -1:]), -1).float().softmax(-1)
     token_confidence, token_id = masked_p[:, :-1].max(-1)
     gt_masks = char_spans_to_token_mask(target['phrase_spans'].to(offsets.device), offsets, valid)
     token_hits = gt_masks[:, token_id].T
@@ -517,14 +524,15 @@ def collect_pass(model, dataset, device, precision: str, batch_size: int):
             valid_logits = tlogits[:, :-1].masked_fill(~valid[None], torch.finfo(tlogits.dtype).min)
             p = torch.cat((valid_logits, tlogits[:, -1:]), -1).softmax(-1)
             ranking = enc['pred_objectness'][b, dense_active].sigmoid() * p[:, :-1].max(-1).values
-            top = dense_active[torch.argsort(ranking, descending=True)[:300]]
+            ranked_dense = dense_active[torch.argsort(ranking, descending=True)]
             selected = outputs['selected_encoder_indices'][b, active]
             if len(set(selected.tolist())) != len(selected):
                 raise ValueError('Active decoder queries reuse an identical dense index.')
             common = dict(offsets=offsets, valid=valid, caption=caption, target=target,
                           classes=classes, size=size)
             stages = {}
-            for name, idx in [('dense_top300', top), ('selected_seeds', selected)]:
+            for name, idx in [('dense_top300', ranked_dense[:300]),
+                              ('dense_top500', ranked_dense[:500]), ('selected_seeds', selected)]:
                 stages[name] = pack_stage(enc['pred_boxes'][b, idx], enc['pred_token_logits'][b, idx],
                                          enc['pred_objectness'][b, idx], query_indices=idx, **common)
             stages['decoder'] = pack_stage(outputs['pred_boxes'][b, active],
@@ -559,7 +567,7 @@ def collect_pass(model, dataset, device, precision: str, batch_size: int):
         raise ValueError('No images collected.')
     ground_truth = deepcopy(acc.ground_truth)
     official = acc.compute(silent=True)
-    own = export_predictions(records)
+    own = export_predictions(records, mode='phrase')
     if len(own) != len(acc.predictions):
         raise ValueError('Diagnostic export count differs from the repository evaluator.')
     for x, y in zip(own, acc.predictions):
@@ -571,7 +579,7 @@ def collect_pass(model, dataset, device, precision: str, batch_size: int):
     oracle_result, _, _ = coco_eval(gold.ground_truth, gold.predictions, cap)
     if oracle_result['AP'] is None or oracle_result['AP'] < .999:
         raise RuntimeError(f'Ground-truth oracle with real CLIP offsets failed: {oracle_result}')
-    return dict(version=CACHE_VERSION, classes=list(classes), image_size=size, records=records,
+    return dict(version=CACHE_VERSION, scoring='phrase', classes=list(classes), image_size=size, records=records,
                 ground_truth=ground_truth, repository_metrics=official, oracle_metrics=oracle_result,
                 token_mapping=token_rows)
 
@@ -603,21 +611,28 @@ def load_cache(path: Path) -> dict:
     return cache
 
 
+def cache_score_mode(cache: dict) -> str:
+    """Caches without scoring metadata retain their original product ranking."""
+    return cache.get("scoring", "product")
+
+
 def recall_tables(cache: dict):
     classes, records = cache['classes'], cache['records']
     totals = np.zeros(len(classes), dtype=int)
     for r in records:
         totals += np.bincount(array(r['gt']['labels'], int), minlength=len(classes))
     stage_rows, per_class = [], []
-    for stage_name in ('dense_top300', 'selected_seeds', 'decoder'):
-        for k in (100, 300, None):
+    for stage_name in records[0]['stages']:
+        budgets = (100, 300, None) if stage_name == 'dense_top300' else (*KS, None)
+        for k in budgets:
             found = np.zeros(len(classes), dtype=int)
             token_covered = cls_covered = 0
             for record in records:
                 stage, gt = record['stages'][stage_name], record['gt']
-                _, used = greedy_matches(stage, gt, k)
+                mode = cache_score_mode(cache) if stage_name == 'decoder' else 'product'
+                _, used = greedy_matches(stage, gt, k, mode=mode)
                 found += np.bincount(array(gt['labels'], int)[used], minlength=len(classes))
-                order = order_for(stage, k)
+                order = order_for(stage, k, mode=mode)
                 ov = ious(stage['boxes'][order], gt['boxes'])
                 cls_hit = array(stage['labels'], int)[order, None] == array(gt['labels'], int)[None]
                 cls_covered += int(((ov >= .5) & cls_hit).any(0).sum())
@@ -635,7 +650,7 @@ def recall_tables(cache: dict):
                                           ground_truth=int(totals[c]), matched=int(found[c]),
                                           recall=float(found[c] / totals[c]) if totals[c] else None))
     ceilings = []
-    for stage_name in ('dense_top300', 'selected_seeds', 'decoder'):
+    for stage_name in records[0]['stages']:
         for threshold in (.5, .75):
             for class_aware in (False, True):
                 matched = sum(maximum_matches(r['stages'][stage_name], r['gt'],
@@ -650,12 +665,14 @@ def prediction_audit(cache: dict):
     classes = cache['classes']
     for r in cache['records']:
         stage, gt = r['stages']['decoder'], r['gt']
-        matches, _ = greedy_matches(stage, gt)
+        mode = cache_score_mode(cache)
+        matches, _ = greedy_matches(stage, gt, mode=mode)
+        stage_scores = score_values(stage, mode)
         overlap = ious(stage['boxes'], gt['boxes'])
         gt_labels, labels = array(gt['labels'], int), array(stage['labels'], int)
         ranks_by_class = Counter()
         disagreement = 0
-        for rank, p in enumerate(order_for(stage), 1):
+        for rank, p in enumerate(order_for(stage, mode=mode), 1):
             c = int(labels[p])
             ranks_by_class[c] += 1
             best = int(overlap[p].argmax())
@@ -676,7 +693,7 @@ def prediction_audit(cache: dict):
             disagreement += token_class != c
             rows.append(dict(image=r['file_name'], image_id=r['image_id'], query=int(stage['query_indices'][p]),
                               rank=rank, class_rank=ranks_by_class[c], inside_COCO100=ranks_by_class[c] <= 100,
-                              **{'class': classes[c]}, score=float(score_values(stage)[p]),
+                              **{'class': classes[c]}, score=float(stage_scores[p]),
                               phrase=float(stage['phrase'][p]), objectness=float(stage['objectness'][p]),
                               no_object=float(stage['no_object'][p]),
                               invalid_token_mass=float(stage['invalid_token_mass'][p]),
@@ -710,10 +727,12 @@ def cmd_analyze(args) -> None:
     cache = load_cache(args.cache)
     gt, records = cache['ground_truth'], cache['records']
     sweep, baseline_classes = [], None
-    variants = [('current', 'product', None, 100), ('phrase_only', 'phrase', None, 100),
+    mode = cache_score_mode(cache)
+    variants = [('current', mode, None, 100), ('phrase_only', 'phrase', None, 100),
+                ('legacy_product', 'product', None, 100),
                 ('objectness_only', 'objectness', None, 100), ('foreground_only', 'foreground', None, 100),
-                ('current_nms_050', 'product', .5, 100), ('current_nms_070', 'product', .7, 100),
-                ('phrase_nms_050', 'phrase', .5, 100), ('current_maxDets300', 'product', None, 300)]
+                ('current_nms_050', mode, .5, 100), ('current_nms_070', mode, .7, 100),
+                ('phrase_nms_050', 'phrase', .5, 100), ('current_maxDets300', mode, None, 300)]
     for name, mode, nms, cap in tqdm(variants, desc='Cached score tests', unit='test'):
         metrics, categories, _ = coco_eval(gt, export_predictions(records, mode, nms), cap)
         if name == 'current':
@@ -728,7 +747,8 @@ def cmd_analyze(args) -> None:
     for row in baseline_classes:
         c = row['class_id']
         per_class.append(dict(**row, validation_objects=lookup[c, 100]['ground_truth'],
-                              R100_global=lookup[c, 100]['recall'], R300_global=lookup[c, 300]['recall']))
+                              R100_global=lookup[c, 100]['recall'], R300_global=lookup[c, 300]['recall'],
+                              R500_global=lookup[c, 500]['recall']))
     predictions, queries, confidence = prediction_audit(cache)
     direct, _, ev = coco_eval(gt, perfect_predictions(gt), required_cap(gt))
     if direct['AP'] is None or direct['AP'] < .999:
@@ -769,13 +789,14 @@ def font(size=14):
 def draw_boxes(image: Image.Image, boxes, labels: list[str], colors) -> Image.Image:
     result = image.convert('RGB').copy()
     draw = ImageDraw.Draw(result)
+    label_font = font(12)
     for b, label, color in zip(array(boxes).reshape(-1, 4), labels, colors):
         x0, y0, x1, y1 = map(float, b)
         if x1 <= x0 or y1 <= y0:
             continue
         draw.rectangle((x0, y0, x1, y1), outline=color, width=2)
         x, y = max(0, min(x0, image.width - 180)), max(0, y0 - 16)
-        draw.text((x, y), label, fill=color, font=font(12), stroke_width=1, stroke_fill='black')
+        draw.text((x, y), label, fill=color, font=label_font, stroke_width=1, stroke_fill='black')
     return result
 
 
@@ -822,10 +843,12 @@ def cmd_visualize(args) -> None:
             image = im.convert('RGB')
         gt, stage = r['gt'], r['stages']['decoder']
         left = draw_boxes(image, gt['boxes'], [classes[int(c)] for c in gt['labels']], ['cyan'] * len(gt['labels']))
-        matches, _ = greedy_matches(stage, gt)
+        mode = cache_score_mode(cache)
+        matches, _ = greedy_matches(stage, gt, mode=mode)
+        stage_scores = score_values(stage, mode)
         ov = ious(stage['boxes'], gt['boxes'])
         gt_labels = array(gt['labels'], int)
-        keep = order_for(stage, args.topk)
+        keep = order_for(stage, args.topk, mode=mode)
         texts, strokes = [], []
         for rank, p in enumerate(keep, 1):
             c = int(stage['labels'][p])
@@ -838,7 +861,7 @@ def cmd_visualize(args) -> None:
                 status = 'wrong_class'
             else:
                 status = 'FP'
-            texts.append(f'{rank} {classes[c]} s={score_values(stage)[p]:.3f} IoU={ov[p].max():.2f}')
+            texts.append(f'{rank} {classes[c]} s={stage_scores[p]:.3f} IoU={ov[p].max():.2f}')
             strokes.append(colors[status])
         right = draw_boxes(image, stage['boxes'][keep], texts, strokes)
         name = f'{position:02d}_{Path(r["file_name"]).stem}.jpg'
@@ -881,8 +904,7 @@ def cmd_samples(args) -> None:
     summary = []
     for component, dataset in enumerate(combined.dataset.datasets):
         kind = 'real' if component == 0 else roots.get(str(dataset.root.resolve()), 'supplement')
-        expected_train = kind != 'oversample'
-        if dataset.transforms.train != expected_train:
+        if not dataset.transforms.train:
             raise RuntimeError(f'Unexpected augmentation policy for {kind}.')
         indices = selected_indices(dataset, args.count, args.seed)
         for i in indices:
@@ -909,9 +931,6 @@ def cmd_samples(args) -> None:
                 pixels = ((tensor.cpu() * std + mean).clamp(0, 1) * 255).round().byte()
                 rendered = Image.fromarray(pixels.permute(1, 2, 0).numpy())
                 right = draw_boxes(rendered, b, target['class_names'], ['lime'] * len(b))
-                if kind == 'oversample' and (not torch.equal(b, boxes)
-                        or not np.allclose(np.asarray(rendered), np.asarray(original), atol=1)):
-                    raise RuntimeError('Oversample received changes beyond tensor conversion/normalization.')
                 name = f'{kind}_{i:05d}_{repeat + 1}.jpg'
                 save_panels(out / name, left, right, f'{kind}: disk image/HBBs | actual training tensor/HBBs',
                             target['caption'])

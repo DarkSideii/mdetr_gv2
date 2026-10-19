@@ -1,3 +1,6 @@
+"""Encode multiscale visual memory with progressive predicted-phrase fusion. Expose final and
+intermediate grounding outputs for supervision.
+"""
 from __future__ import annotations
 
 from copy import deepcopy

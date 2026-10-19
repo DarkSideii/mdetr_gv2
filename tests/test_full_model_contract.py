@@ -1,3 +1,6 @@
+"""Test assembled model interfaces and gradient flow with small test doubles. Preserve the image-
+and-caption-only detector contract.
+"""
 from __future__ import annotations
 
 import inspect
@@ -183,3 +186,31 @@ def test_open_vocabulary_and_config_contracts(tmp_path: Path):
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
     with pytest.raises(ConfigError, match="full caption token sequence"):
         load_config(path)
+
+
+def test_training_cli_forwards_only_supported_checkpoint_arguments(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    import train as entry
+    import src.data.synthetic as synthetic
+    from src.engine.trainer import train as run_training
+
+    cfg = {"training": {"output_dir": "unused"}}
+    loader = SimpleNamespace(dataset=SimpleNamespace())
+    monkeypatch.setattr(entry, "load_config", lambda *args: cfg)
+    monkeypatch.setattr(entry, "build_dataloaders", lambda config: (loader, loader))
+    monkeypatch.setattr(synthetic, "attach_synthetic_data", lambda c, t, v, **k: (t, v))
+    monkeypatch.setattr(entry, "build_model", lambda config: nn.Linear(2, 2))
+    monkeypatch.setattr(entry, "build_criterion", lambda config: nn.Identity())
+    forwarded = {}
+
+    def capture(**kwargs):
+        inspect.signature(run_training).bind(**kwargs)
+        forwarded.update(kwargs)
+
+    monkeypatch.setattr(entry, "train", capture)
+    monkeypatch.setattr(sys, "argv", ["train.py", "--config", "example.yaml",
+                                     "--phase", "joint", "--init-checkpoint", "phase2.pt"])
+    assert entry.main() == 0
+    assert forwarded["init_checkpoint"] == "phase2.pt"
+    assert "init_weights_only" not in forwarded

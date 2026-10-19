@@ -1,18 +1,9 @@
+"""Apply axial RoPE to queries and sampled keys in multiscale deformable attention. Geometry and
+value aggregation follow MMCV (Apache-2.0), sampled-key weighting follows Lite-DETR, and rotary
+frequencies follow RoPE-ViT. MMCV provides CUDA aggregation and its CPU reference.
+"""
 from __future__ import annotations
 
-"""Key-aware multi-scale deformable attention with 2D RoPE on Q and sampled K.
-
-Design basis:
-- Sampling offsets, reference-point geometry, radial offset initialization, and
-  value aggregation follow OpenMMLab MMCV's Apache-2.0
-  MultiScaleDeformableAttention implementation.
-- Key-aware sampled Q/K weighting follows the published Lite-DETR KDA idea.
-- Axial 2D rotary frequencies follow the published RoPE-ViT formulation.
-
-The custom part samples projected keys and computes RoPE-aware QK logits. The
-actual weighted value aggregation still uses MMCV's official deformable
-attention function, including its compiled CUDA implementation when available.
-"""
 
 import math
 import warnings

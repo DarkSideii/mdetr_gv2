@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+"""Create one offline rare-class variant per eligible training image. Stack randomly selected
+augmentations while preserving every annotated object.
+"""
 from __future__ import annotations
 
 import argparse
@@ -406,8 +409,6 @@ def generate(args: argparse.Namespace) -> None:
     classes = get_classes(args)
     records, source = load_inventory(args.root, args.manifest, classes, args.format)
     rare = rare_labels(args, count_classes(records, classes), classes)
-    if args.copies_per_image != 1:
-        raise ValueError("Exact original filenames permit only --copies-per-image 1 per output directory.")
     if args.max_new < 1:
         raise ValueError("--max-new must be positive.")
     if not 0 < args.strength <= 1 or not math.isfinite(args.strength):
@@ -467,8 +468,6 @@ def parser() -> argparse.ArgumentParser:
     g = sub.add_parser("generate", help="Write only images/ and annotations/ with original filenames.")
     add_input_args(g)
     add_rare_args(g)
-    g.add_argument("--copies-per-image", type=int, default=1, choices=[1],
-                   help="One extra variant per original per output directory, preserving its exact filename.")
     g.add_argument("--max-new", type=int, default=500, help="Safety cap; randomizes jobs before limiting.")
     g.add_argument("--augmentations", choices=AUGMENTATIONS, nargs="+", required=True,
                    help=("Each enabled operation gets its own fresh, internally randomized "

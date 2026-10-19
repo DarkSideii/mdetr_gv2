@@ -1,15 +1,11 @@
-"""Shared HBB I/O, provenance and review helpers. No Torch or dataset ontology.
-
-Coordinates are absolute pixel coordinates in [0, width-1] x [0, height-1].
-Supported annotations: hbb8 (DOTA-style HBB corners) and xyxy text, each followed
-by a class name and optional integer difficulty. Oriented polygons are rejected.
+"""Share HBB parsing, source-provenance checks, and offline augmentation utilities. Keep generic
+class lists independent of detector imports.
 """
 from __future__ import annotations
 
 import argparse
 import csv
 import hashlib
-import html
 import json
 import math
 import re
@@ -18,8 +14,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageFont
 
 VERSION = "offline_hbb_synthetic_v1"
 
@@ -184,10 +179,6 @@ def write_boxes(path: Path, boxes: list[Box], size: tuple[int, int], fmt: str = 
     path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
 
-def overlap(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
-    return max(0., min(a[2], b[2]) - max(a[0], b[0])) * max(0., min(a[3], b[3]) - max(a[1], b[1]))
-
-
 def load_inventory(root: Path, manifest: Path, classes: list[str], fmt: str) -> tuple[list[dict], dict]:
     """Read MDETR saved split JSON or generic CSV: image,annotation,subset,group.
 
@@ -318,98 +309,6 @@ def font(size: int):
         return ImageFont.truetype("DejaVuSans.ttf", size)
     except OSError:
         return ImageFont.load_default()
-
-
-def overlay(image: Image.Image, boxes: list[Box], pasted_index: int | None = None) -> Image.Image:
-    result = image.convert("RGB").copy()
-    draw = ImageDraw.Draw(result)
-    for i, box in enumerate(boxes):
-        color = "#ff2975" if i == pasted_index else "#1dee9d"
-        draw.rectangle(box.xyxy, outline=color, width=max(1, image.width // 300))
-        label = f"{i}: {box.label}"
-        label_font = font(max(8, min(14, image.width // 60)))
-        bounds = draw.textbbox((0, 0), label, font=label_font, stroke_width=1)
-        text_width, text_height = bounds[2]-bounds[0], bounds[3]-bounds[1]
-        x = max(0, min(box.x0, image.width-text_width-2))
-        y = max(0, min(box.y0-text_height-3, image.height-text_height-3))
-        draw.text((x, y), label, fill=color, stroke_width=1, stroke_fill="black", font=label_font)
-    return result
-
-
-def save_candidate(out: Path, image: Image.Image, boxes: list[Box], item: dict, classes: list[str]) -> dict:
-    stem = item["id"]
-    ip = out / "images" / f"{stem}.png"
-    ap = out / "annotations" / f"{stem}.txt"
-    ip.parent.mkdir(parents=True, exist_ok=True)
-    image.convert("RGB").save(ip)
-    write_boxes(ap, boxes, image.size, "hbb8")
-    parsed = read_boxes(ap, classes, image.size, "hbb8")
-    if len(parsed) != len(boxes) or any(not np.allclose(a.xyxy, b.xyxy, atol=2e-6, rtol=0)
-                                      or a.label != b.label for a, b in zip(parsed, boxes)):
-        raise ValueError("Annotation round-trip failed.")
-    op = out / "review" / f"{stem}_boxes.jpg"
-    op.parent.mkdir(parents=True, exist_ok=True)
-    overlay(image, boxes, item.get("pasted_index")).save(op, quality=95)
-    return {**item, "image": ip.relative_to(out).as_posix(), "annotation": ap.relative_to(out).as_posix(),
-            "width": image.width, "height": image.height, "image_sha256": digest(ip),
-            "pixels_sha256": pixel_digest(image), "annotation_sha256": digest(ap),
-            "classes_present": sorted({b.label for b in boxes})}
-
-
-def build_review(out: Path, manifest: dict, columns: int = 4, rows: int = 4) -> None:
-    items = manifest["records"]
-    review_dir = out / "review"
-    review_dir.mkdir(parents=True, exist_ok=True)
-    # A human must explicitly accept every candidate. Never auto-approve.
-    with (out / "review.csv").open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=["id", "decision", "notes"])
-        writer.writeheader()
-        writer.writerows({"id": r["id"], "decision": "", "notes": ""} for r in items)
-    tiles = []
-    tile_w, tile_h = 320, 350
-    entries = []
-    for item in items:
-        image_path = safe_path(out, item["image"])
-        annotated = review_dir / f"{item['id']}_boxes.jpg"
-        with Image.open(annotated) as image:
-            thumb = ImageOps.contain(image.convert("RGB"), (tile_w, 306))
-        tile = Image.new("RGB", (tile_w, tile_h), "#20242a")
-        tile.paste(thumb, ((tile_w - thumb.width) // 2, 0))
-        d = ImageDraw.Draw(tile)
-        d.text((6, 310), item["id"], fill="white", font=font(13))
-        d.text((6, 329), item.get("kind", "") + " | " + ", ".join(item["classes_present"])[:32],
-               fill="white", font=font(12))
-        tiles.append(tile)
-        detail = f'<a href="{html.escape(item["detail"])}">detail</a>' if item.get("detail") else ""
-        entries.append(f'<article><h3>{html.escape(item["id"])}</h3>'
-                       f'<a href="{html.escape(item["image"])}">clean image</a> · '
-                       f'<a href="review/{html.escape(item["id"])}_boxes.jpg">boxes</a> · {detail}'
-                       f'<br><img loading="lazy" src="review/{html.escape(item["id"])}_boxes.jpg" width="320"></article>')
-    sheet_links = []
-    per_sheet = columns * rows
-    for start in range(0, len(tiles), per_sheet):
-        batch = tiles[start:start + per_sheet]
-        sheet = Image.new("RGB", (columns * tile_w, math.ceil(len(batch) / columns) * tile_h), "#20242a")
-        for j, tile in enumerate(batch):
-            sheet.paste(tile, ((j % columns) * tile_w, (j // columns) * tile_h))
-        name = f"sheet_{start // per_sheet + 1:03d}.jpg"
-        sheet.save(review_dir / name, quality=92)
-        sheet_links.append(f'<a href="review/{name}">{name}</a>')
-    (out / "review.html").write_text(
-        '<!doctype html><meta charset="utf-8"><title>Synthetic review</title>'
-        '<style>body{font-family:sans-serif}main{display:flex;flex-wrap:wrap;gap:20px}article{width:330px}</style>'
-        '<h1>Review candidates</h1><p>Edit review.csv: decision must be accept or reject. '
-        'Blank rows are NOT approved. Inspect full-size images and details, not thumbnails alone. '
-        'Green boxes are originals; pink is the pasted object.</p>' + " · ".join(sheet_links) +
-        '<main>' + "\n".join(entries) + '</main>', encoding="utf-8")
-
-
-def finish_candidates(out: Path, source: dict, items: list[dict], report: dict) -> None:
-    value = {"schema": VERSION, "status": "candidates", "annotation_format": "hbb8",
-             "source": source, "records": items, "report": report}
-    write_json(out / "manifest.json", value)
-    build_review(out, value)
-    print(f"Saved {len(items)} candidates to {out}; review {out / 'review.html'}")
 
 
 def checked_item(root: Path, item: dict, classes: list[str]) -> list[Box]:

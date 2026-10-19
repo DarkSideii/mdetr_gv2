@@ -1,3 +1,6 @@
+"""Assemble the visual backbone, text tower, multimodal encoder, and dynamic-query decoder. Accept
+only images and captions for detector inference.
+"""
 from __future__ import annotations
 
 from typing import Any

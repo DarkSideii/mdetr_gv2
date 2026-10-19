@@ -1,3 +1,6 @@
+"""Map caption-token probabilities to evaluation categories and accumulate HBB predictions. Compute
+COCO AP and separate one-to-one detection recall without NMS.
+"""
 from __future__ import annotations
 
 import io
@@ -42,7 +45,7 @@ def detection_recalls(
             gt_by_image[gt["image_id"]].append(gt)
     for prediction in predictions:
         pred_by_image[prediction["image_id"]].append(prediction)
-    hits, total = {300: 0, 500: 0}, 0
+    hits, total = {100: 0, 300: 0, 500: 0}, 0
     for image_id, truth in gt_by_image.items():
         total += len(truth)
         boxes = np.array([item["bbox"] for item in truth], dtype=np.float64)
@@ -121,12 +124,14 @@ class CocoHBBAccumulator:
                 continue
             class_ids = list(masks)
             active = torch.nonzero(outputs["query_mask"][b], as_tuple=False).flatten()
+            active_probabilities = probabilities[b, active, :-1]
             phrase_scores = torch.stack([
-                probabilities[b, active, :-1][:, mask].sum(-1) for mask in masks.values()
+                active_probabilities[:, mask].sum(-1) for mask in masks.values()
             ], -1)
             scores, best_classes = phrase_scores.max(-1)
-            for query_index, score, class_index in zip(active.tolist(), scores.tolist(), best_classes.tolist()):
-                x0, y0, x1, y1 = abs_boxes[b, query_index].detach().cpu().tolist()
+            selected_boxes = abs_boxes[b, active].detach().cpu().tolist()
+            for box, score, class_index in zip(selected_boxes, scores.tolist(), best_classes.tolist()):
+                x0, y0, x1, y1 = box
                 self.predictions.append({
                     "image_id": image_id, "category_id": class_ids[class_index] + 1,
                     "bbox": [x0, y0, max(0.0, x1 - x0), max(0.0, y1 - y0)],

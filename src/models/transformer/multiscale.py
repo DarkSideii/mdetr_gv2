@@ -1,3 +1,6 @@
+"""Flatten P3-P5 features and masks into encoder memory. Retain level shapes, reference
+coordinates, and valid-image ratios.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass

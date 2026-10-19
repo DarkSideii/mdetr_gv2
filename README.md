@@ -29,13 +29,7 @@ FAIR1M_ROOT/val/images
 FAIR1M_ROOT/val/labels
 FAIR1M_ROOT/val/fair1m_val_captions.csv
 ```
-Training uses a fixed group-aware holdout created from the physical `train/`
-directory: approximately 90% is used for optimization and 10% for validation
-and checkpoint selection. Chips originating from the same source image are kept
-on the same side of the split to reduce overlap leakage.
-
-The physical `val/` directory is reserved for final testing and is not used for
-training-time validation.
+Training uses a fixed, source-grouped holdout from `train/` (approximately 90% training, 10% validation). The split approximates the original per-class object proportions and requires every configured class on both sides; otherwise it fails. Chips from the same source image and exact duplicate images stay together. The physical `val/` directory remains reserved for final testing.
 
 ### Optional Phase 3 caption judging
 
@@ -112,7 +106,7 @@ coarse normalized cxcywh box
 
 Candidates are ranked using objectness multiplied by predicted grounding confidence. The selected encoder features and coarse boxes become image-dependent decoder queries; no fixed learned query table is used.
 
-The default selector uses a maximum of 300 query slots, a minimum of 50 active queries, a score threshold of 0.05, and one diversity seed per predicted caption token before filling remaining slots from the global ranking. Query tensors are padded to the configured maximum, and inactive slots are masked during decoder processing.
+The default selector uses a maximum of 500 query slots, a minimum of 50 active queries, a score threshold of 0.05, and one diversity seed per predicted caption token before filling remaining slots from the global ranking. Query tensors are padded to the configured maximum, and inactive slots are masked during decoder processing.
 
 Each decoder layer uses:
 
@@ -122,7 +116,7 @@ Each decoder layer uses:
 4. a feed-forward network;
 5. iterative box refinement.
 
-Inactive padded dynamic queries are masked. Decoder phrase grounding is recomputed rather than copied unchanged from the encoder.
+Inactive padded dynamic queries are masked. Decoder phrase grounding is recomputed rather than copied unchanged from the encoder. Encoder objectness ranks candidate seeds; final detections use decoder grounding confidence without multiplying encoder objectness, and no NMS is applied.
 
 ### Deformable Q/K RoPE
 
@@ -168,7 +162,7 @@ decoder GSIoU                           2.0
 ```
 `encoder_intermediate_token` is applied independently to every non-final encoder layer. With the default three-layer encoder, each of the two earlier layers receives a token/span loss weight of 0.5. These intermediate grounding losses are summed and are not averaged or divided by encoder depth.
 
-The encoder still receives coarse-box losses because its boxes initialize the dynamic decoder queries, but those localization weights are reduced so phrase-location learning remains the Phase 1 priority. L1 uses normalized cxcywh; GSIoU uses absolute 704-pixel box dimensions.
+The encoder still receives coarse-box losses because its boxes initialize the dynamic decoder queries, but those localization weights are reduced so phrase-location learning remains the Phase 1 priority. L1 uses normalized cxcywh; GSIoU uses absolute 704-pixel box dimensions. Decoder token loss supervises every active unmatched query as no-object (weight 0.1), including auxiliary layers; padding is excluded. The encoder retains hard-negative mining.
 
 ## Configuration
 
@@ -387,7 +381,7 @@ Each phase is run separately and uses its own epoch count, optimizer/scheduler
 run, checkpoints, and `metrics.csv`. Later phases automatically initialize from
 the previous phase's best checkpoint.
 
-LLM caption judging is optional for Phase 3 and runs separately from `train.py`.
+LLM caption judging is optional for Phase 3 and runs separately from `train.py`. Phase 3 can also train with approved Copy-Paste and oversampled chips; both receive the same online augmentations as real training images. Synthetic data must come from the training split, while validation remains real-only.
 
 ```bash
 python train.py --config configs/gv2_fair1m.yaml --phase encoder_pretrain
@@ -423,13 +417,14 @@ list or ground-truth phrase spans are supplied to the detector.
 - absolute `xyxy` box coordinates;
 - objectness;
 - grounding confidence;
-- combined detection score;
+- decoder grounding score;
 - no-object probability;
 - the highest-scoring caption token and character offset;
 - scores for all valid caption tokens.
 
 `top_token_text` represents the highest-scoring individual token substring and
 should not be interpreted as an automatically reconstructed multi-token phrase.
+COCO scoring sums probabilities over each known class phrase; vocabulary-free postprocessing uses the highest-scoring caption token instead. Neither multiplies final scores by encoder objectness.
 
 ## Phase metrics
 
@@ -440,7 +435,7 @@ useful for that phase.
 
 - `encoder_span_mass`: probability placed on the correct caption span;
 - `encoder_coarse_iou`: mean IoU of dense encoder boxes matched to ground-truth objects;
-- `seed_grounded_recall@300`: fraction of GT objects recovered among the top 300 ranked dense encoder candidates with both correct grounding and IoU at the configured threshold.
+- `seed_grounded_recall@100/200/300/500`: fraction of GT objects covered by the top-K ranked encoder candidates with correct phrase grounding and IoU ≥ 0.5.
 
 `Coarse` means an encoder box before decoder refinement. Selected coarse boxes
 initialize dynamic decoder queries; the dense encoder average is not the selected-seed average.
@@ -450,16 +445,15 @@ initialize dynamic decoder queries; the dense encoder average is not the selecte
 - `decoder_box_iou`: mean IoU of matched final decoder boxes;
 - `decoder_box_iou_gain`: mean IoU improvement from each matched prediction's own selected encoder seed to its final box;
 - `decoder_span_mass_gain`: mean correct-span probability change from each matched prediction's own selected encoder seed to its final prediction;
-- `decoder_grounded_recall`: final recall requiring both correct grounding and
-  sufficient box overlap.
+- `decoder_grounded_recall`: fraction of GT objects covered by any active decoder query with correct phrase grounding and IoU ≥ 0.5 (not confidence-ranked or one-to-one).
 
 **Phase 3 — joint training** retains encoder/decoder safeguards and reports COCO
-HBB `AP`, `AP50`, `AP75`, `APS`, `APM`, and `APL` every epoch.
+HBB `AP`, `AP50`, `AP75`, `APS`, `APM`, and `APL` every epoch, plus score-ranked, class-aware, one-to-one final detection Recall@100/300/500 (IoU ≥ 0.5). COCO AP still uses up to 100 detections per image.
 
 **Phase 4 — localization fine-tuning** emphasizes final localization and COCO
 HBB metrics while retaining minimal grounding safeguards.
 
-The best checkpoint uses grounded seed Recall@300 in Phase 1, final grounded
+The best checkpoint uses grounded seed Recall@500 in Phase 1, final grounded
 decoder recall in Phase 2, COCO AP in Phase 3, and COCO AP75 in Phase 4.
 
 ## Tests

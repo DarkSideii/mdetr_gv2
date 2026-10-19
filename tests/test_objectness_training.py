@@ -1,7 +1,5 @@
-"""Two small CPU regressions. No stored fixture CSV, dataset, CLIP or MMCV needed.
-
-These exercise the real criterion, proposal head, phase controls, optimizer,
-clipping and trainer. The tiny stand-in network is not a full-model quality test.
+"""Test dense objectness gradients and a tiny real trainer loop. Use inline fixtures without an
+external diagnostic module.
 """
 from types import SimpleNamespace
 
@@ -15,7 +13,7 @@ from src.models.heads import EncoderProposalHead
 
 
 def test_objectness_focal_split_signs_padding_and_upstream_gradients():
-    from audit_objectness_training import objectness_terms
+    from src.losses.criterion import sigmoid_focal_loss
 
     torch.manual_seed(7)
     head = EncoderProposalHead(8)
@@ -26,7 +24,12 @@ def test_objectness_focal_split_signs_padding_and_upstream_gradients():
                'query_mask': torch.tensor([[True]*8 + [False]])}
     criterion = SetCriterion(HungarianMatcher())
     matches = [(torch.tensor([2, 6]), torch.tensor([0, 1]))]
-    positive, negative, pos_mask, neg_mask = objectness_terms(criterion, outputs, matches)
+    pos_mask = torch.zeros_like(outputs["query_mask"])
+    pos_mask[0, matches[0][0]] = True
+    neg_mask = outputs["query_mask"] & ~pos_mask
+    terms = sigmoid_focal_loss(logits, pos_mask.to(logits.dtype), reduction="none")
+    positive = terms[pos_mask].sum() / pos_mask.sum()
+    negative = terms[neg_mask].sum() / pos_mask.sum()
     total = criterion._objectness_loss(outputs, matches)
     torch.testing.assert_close(positive + negative, total)
     total.backward()

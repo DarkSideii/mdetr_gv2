@@ -1,3 +1,6 @@
+"""Pad image batches and retain their masks, targets, and captions. Move the resulting nested
+tensors together.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass

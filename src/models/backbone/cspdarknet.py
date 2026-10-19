@@ -1,3 +1,6 @@
+"""Extract stride-8, stride-16, and stride-32 visual features through timm. Keep the detector
+backbone interface restricted to P3-P5.
+"""
 from __future__ import annotations
 
 from typing import Sequence
