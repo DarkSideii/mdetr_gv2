@@ -298,7 +298,7 @@ def validation_summary(model, criterion, loader, device, precision, phase, loss_
     model.eval()
     accumulator = _MetricAccumulator()
     coco = (CocoHBBAccumulator(image_size=image_size, ontology_classes=ontology_classes,
-                               iou_threshold=iou_threshold) if phase.coco_eval else None)
+                               iou_threshold=iou_threshold) if (phase.coco_eval or phase.name == "decoder_handoff") else None)
     for samples, targets, captions in loader:
         samples, targets = samples.to(device), move_targets_to_device(targets, device)
         with _autocast_context(device, precision):
@@ -329,7 +329,7 @@ def _phase_metric_lines(metrics, phase, topk_values) -> list[str]:
         groups = [("encoder", ["encoder_span_mass", "encoder_coarse_iou", *seed_keys])]
     elif phase.name == "decoder_handoff":
         groups = [("decoder", ["decoder_box_iou", "decoder_box_iou_gain", "decoder_span_mass_gain",
-                               "decoder_grounded_recall"])]
+                               "decoder_grounded_recall", "AP"])]
     elif phase.name == "joint":
         groups = [
             ("losses", ["val_encoder_token", "val_encoder_objectness", "val_encoder_l1", "val_encoder_gsiou",
@@ -354,7 +354,7 @@ def _reported_metrics(metrics, phase, topk_values) -> dict[str, float]:
         keys = ["val_loss", "encoder_span_mass", "encoder_coarse_iou",
                 *[f"seed_grounded_recall@{k}" for k in topk_values]]
     elif phase.name == "decoder_handoff":
-        keys = ["val_loss", "decoder_box_iou", "decoder_box_iou_gain", "decoder_span_mass_gain", "decoder_grounded_recall"]
+        keys = ["val_loss", "decoder_box_iou", "decoder_box_iou_gain", "decoder_span_mass_gain", "decoder_grounded_recall", "AP"]
     else:
         return dict(metrics)
     return {key: metrics[key] for key in keys if key in metrics}
@@ -362,7 +362,7 @@ def _reported_metrics(metrics, phase, topk_values) -> dict[str, float]:
 
 def _primary_metric(metrics, phase, topk_values) -> tuple[str, float]:
     key = {"encoder_pretrain": f"seed_grounded_recall@{max(topk_values)}",
-           "decoder_handoff": "decoder_grounded_recall", "joint": "AP", "localization": "AP75"}[phase.name]
+           "decoder_handoff": "AP", "joint": "AP", "localization": "AP75"}[phase.name]
     return (key, metrics[key]) if key in metrics else ("negative_val_loss", -metrics["val_loss"])
 
 
