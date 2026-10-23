@@ -23,6 +23,7 @@ from ..data.phrase_token_targets import build_batch_token_targets
 from ..losses.box_ops import box_cxcywh_to_xyxy, box_iou
 from ..losses.criterion import LossScales, SetCriterion
 from ..utils import move_targets_to_device
+from ..utils.query_checkpoint import load_query_model_state
 from .evaluator import CocoHBBAccumulator
 from .optim import WarmupStepPhaseScheduler, build_optimizer, build_scheduler
 
@@ -228,6 +229,18 @@ def _add_seed_recalls(accumulator, *, encoder, targets, token_targets, valid_tok
 
 def _add_decoder_improvement_metrics(accumulator, *, outputs, targets, token_targets, valid_token_mask, decoder_indices):
     final_p = _token_probabilities(outputs["pred_token_logits"], valid_token_mask)
+    if "initial_reference_boxes" in outputs:
+        # Learned queries have no corresponding encoder seed. Report their final
+        # grounding and box quality; do not fabricate seed-relative gains.
+        for b, (source, destination) in enumerate(decoder_indices):
+            if not source.numel():
+                continue
+            mass, _ = _matched_span_values(final_p, token_targets, b, source, destination)
+            iou = _aligned_box_iou(outputs["pred_boxes"][b, source],
+                                   targets[b]["boxes"].to(final_p.device)[destination])
+            accumulator.add_sum("decoder_span_mass", mass.sum(), mass.numel())
+            accumulator.add_sum("decoder_box_iou", iou.sum(), iou.numel())
+        return
     seed_p = _token_probabilities(outputs["selected_encoder_token_logits"], valid_token_mask)
     for b, (source, destination) in enumerate(decoder_indices):
         if not source.numel():
@@ -330,6 +343,8 @@ def _phase_metric_lines(metrics, phase, topk_values) -> list[str]:
     elif phase.name == "decoder_handoff":
         groups = [("decoder", ["decoder_box_iou", "decoder_box_iou_gain", "decoder_span_mass_gain",
                                "decoder_grounded_recall", "AP"])]
+        if "decoder_box_iou_gain" not in metrics and "decoder_span_mass" in metrics:
+            groups[0][1].insert(1, "decoder_span_mass")
     elif phase.name == "joint":
         groups = [
             ("losses", ["val_encoder_token", "val_encoder_objectness", "val_encoder_l1", "val_encoder_gsiou",
@@ -355,6 +370,8 @@ def _reported_metrics(metrics, phase, topk_values) -> dict[str, float]:
                 *[f"seed_grounded_recall@{k}" for k in topk_values]]
     elif phase.name == "decoder_handoff":
         keys = ["val_loss", "decoder_box_iou", "decoder_box_iou_gain", "decoder_span_mass_gain", "decoder_grounded_recall", "AP"]
+        if "decoder_box_iou_gain" not in metrics and "decoder_span_mass" in metrics:
+            keys.append("decoder_span_mass")
     else:
         return dict(metrics)
     return {key: metrics[key] for key in keys if key in metrics}
@@ -381,12 +398,13 @@ def _write_metrics_csv(path: Path, row: dict[str, Any]) -> None:
         writer.writerow(row)
 
 
-def _load_model_checkpoint(model, criterion, checkpoint_path: Path, expected_data_split) -> dict[str, Any]:
+def _load_model_checkpoint(model, criterion, checkpoint_path: Path, expected_data_split,
+                           *, allow_phase1_handoff: bool = False) -> dict[str, Any]:
     if not checkpoint_path.is_file():
         raise FileNotFoundError(f"Checkpoint does not exist: {checkpoint_path}")
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     check_checkpoint_split(checkpoint, expected_data_split)
-    model.load_state_dict(checkpoint["model"], strict=True)
+    load_query_model_state(model, checkpoint, allow_phase1_handoff=allow_phase1_handoff)
     criterion.load_state_dict(checkpoint.get("criterion", {}), strict=False)
     return checkpoint
 
@@ -417,6 +435,10 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
         resume_checkpoint = _load_model_checkpoint(model, criterion, resume_path, data_split)
         if resume_checkpoint.get("phase", phase.name) != phase.name:
             raise ValueError("Resume checkpoint belongs to a different phase.")
+        if (phase.name == "decoder_handoff"
+                and resume_checkpoint.get("primary_metric", {}).get("name") != "AP"):
+            raise ValueError("This Phase 2 checkpoint was not selected by AP. "
+                             "Start a fresh Phase 2 run instead of resuming its recall best_value.")
         start_epoch = int(resume_checkpoint.get("phase_epoch", -1)) + 1
         global_step = int(resume_checkpoint.get("global_step", 0))
         best_value = float(resume_checkpoint.get("best_value", float("-inf")))
@@ -426,7 +448,10 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
         resolved_init = (Path(init_checkpoint).expanduser().resolve() if init_checkpoint else
                          output_root / previous / "checkpoint_best.pt" if previous else None)
         if resolved_init is not None:
-            _load_model_checkpoint(model, criterion, resolved_init, data_split)
+            _load_model_checkpoint(
+                model, criterion, resolved_init, data_split,
+                allow_phase1_handoff=phase.name == "decoder_handoff",
+            )
             initialization_source = str(resolved_init)
     model.train()
     criterion.train()
@@ -472,7 +497,9 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
     if initialization_source:
         print(f"initialized from: {initialization_source}")
     print(f"decoder={'on' if phase.run_decoder else 'off'} encoder_trainable={phase.encoder_trainable} "
-          f"decoder_trainable={phase.decoder_trainable} coco_eval={phase.coco_eval}")
+          f"decoder_trainable={phase.decoder_trainable} "
+          f"coco_eval={phase.coco_eval or phase.name == 'decoder_handoff'}")
+    print(f"query_mode={getattr(model, 'query_mode', 'dynamic')}")
     metrics_path = phase_output / "metrics.csv"
     if resume is None and metrics_path.exists():
         metrics_path.unlink()

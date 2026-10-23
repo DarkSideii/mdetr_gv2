@@ -89,6 +89,10 @@ def validate_config(config: dict[str, Any]) -> None:
     if dataset_type not in {"dota", "fair1m"}:
         raise ConfigError("data.dataset_type must be 'dota' or 'fair1m'.")
 
+    query_mode = get(config, "model.query_mode", "dynamic")
+    if query_mode not in ("dynamic", "learned"):
+        raise ConfigError("model.query_mode must be dynamic or learned.")
+
     fraction = float(get(config, "data.holdout.fraction", 0.10))
     if not math.isfinite(fraction) or not 0 < fraction < 1:
         raise ConfigError("data.holdout.fraction must be between 0 and 1.")

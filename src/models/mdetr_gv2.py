@@ -1,10 +1,11 @@
-"""Assemble the visual backbone, text tower, multimodal encoder, and dynamic-query decoder. Accept
+"""Assemble the visual backbone, text tower, multimodal encoder, and grounding decoder. Accept
 only images and captions for detector inference.
 """
 from __future__ import annotations
 
 from typing import Any
 
+import torch
 from torch import nn
 
 from ..data.collate import NestedTensor
@@ -12,6 +13,7 @@ from .backbone import CSPDarknetBackbone
 from .fusion import VisualPAN
 from .heads import EncoderProposalHead
 from .queries import DynamicQuerySelector
+from .queries.learned_queries import LearnedQueryInitializer
 from .text import FrozenCLIPTextEncoder
 from .transformer import DeformableDecoder, DeformableMultimodalEncoder
 from .transformer.multiscale import flatten_multiscale
@@ -45,8 +47,12 @@ class MDETRGv2(nn.Module):
         min_queries: int,
         query_threshold: float,
         per_token_seed: int,
+        query_mode: str = "dynamic",
     ) -> None:
         super().__init__()
+        if query_mode not in {"dynamic", "learned"}:
+            raise ValueError("query_mode must be dynamic or learned.")
+        self.query_mode = query_mode
         if num_feature_levels != 3:
             raise ValueError("MDETR-Gv2 only supports P3/P4/P5.")
 
@@ -96,6 +102,11 @@ class MDETRGv2(nn.Module):
             rope_base=rope_base,
             rope_scale=rope_scale,
         )
+        if query_mode == "learned":
+            # Under decoder.* so Phase 2 unfreezes and optimizes both embeddings.
+            # Do not consume extra RNG state for shared Phase 1 initialization.
+            with torch.random.fork_rng(devices=[]):
+                self.decoder.learned_queries = LearnedQueryInitializer(d_model)
 
     def _encode(
         self,
@@ -179,15 +190,17 @@ class MDETRGv2(nn.Module):
         multiscale = state["multiscale"]
         memory = state["memory"]
 
-        queries = self.query_selector(
-            memory=memory,
-            proposal_boxes=state["proposal_boxes"],
-            token_logits=state["grounding_logits"],
-            objectness_logits=state["objectness_logits"],
-            memory_padding_mask=multiscale.padding_mask,
-            valid_token_mask=text.valid_token_mask,
-        )
-
+        if self.query_mode == "learned":
+            queries = self.decoder.learned_queries(memory)
+        else:
+            queries = self.query_selector(
+                memory=memory,
+                proposal_boxes=state["proposal_boxes"],
+                token_logits=state["grounding_logits"],
+                objectness_logits=state["objectness_logits"],
+                memory_padding_mask=multiscale.padding_mask,
+                valid_token_mask=text.valid_token_mask,
+            )
         decoded = self.decoder(
             queries.content,
             queries.reference_boxes,
@@ -206,7 +219,6 @@ class MDETRGv2(nn.Module):
                 "pred_boxes": boxes,
                 "pred_token_logits": grounding_logits,
                 "query_mask": queries.query_mask,
-                "pred_seed_scores": queries.seed_scores,
             }
             for boxes, grounding_logits in zip(
                 decoded.boxes[:-1],
@@ -219,13 +231,21 @@ class MDETRGv2(nn.Module):
             {
                 "pred_boxes": decoded.boxes[-1],
                 "pred_token_logits": decoded.grounding_logits[-1],
-                "pred_seed_scores": queries.seed_scores,
-                "pred_grounding_confidence": queries.grounding_confidence,
-                "pred_objectness": queries.objectness_logits,
                 "query_mask": queries.query_mask,
-                "selected_encoder_indices": queries.indices,
-                "selected_encoder_token_logits": queries.encoder_token_logits,
                 "aux_outputs": aux_outputs,
             }
         )
+        if self.query_mode == "dynamic":
+            for auxiliary in aux_outputs:
+                auxiliary["pred_seed_scores"] = queries.seed_scores
+            outputs.update({
+                "pred_seed_scores": queries.seed_scores,
+                "pred_grounding_confidence": queries.grounding_confidence,
+                "pred_objectness": queries.objectness_logits,
+                "selected_encoder_indices": queries.indices,
+                "selected_encoder_token_logits": queries.encoder_token_logits,
+            })
+        else:
+            # Diagnostic provenance, not selected encoder seeds or fake scores.
+            outputs["initial_reference_boxes"] = queries.reference_boxes
         return outputs

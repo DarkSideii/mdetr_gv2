@@ -11,6 +11,7 @@ from src.config import get, load_config
 from src.data.ontologies import get_ontology
 from src.data.holdout import check_checkpoint_split
 from src.engine import evaluate
+from src.utils.query_checkpoint import load_query_model_state
 
 
 def _append_architecture_overrides(args: argparse.Namespace) -> list[str]:
@@ -52,14 +53,14 @@ def main() -> int:
     args = parser.parse_args()
     config = load_config(args.config, _append_architecture_overrides(args))
     device = torch.device(get(config, "training.device", "cuda"))
-    checkpoint = torch.load(args.checkpoint, map_location="cpu")
+    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     training_split = checkpoint.get("data_split")
     check_checkpoint_split(checkpoint, training_split or {})
     evaluation_loader = build_evaluation_loader(
         config, split=args.split, training_split=training_split,
     )
     model = build_model(config).to(device)
-    model.load_state_dict(checkpoint["model"], strict=True)
+    load_query_model_state(model, checkpoint)
     ontology = get_ontology(get(config, "data.dataset_type"))
     metrics = evaluate(
         model=model,

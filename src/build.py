@@ -149,6 +149,7 @@ def build_model(config: dict[str, Any]) -> MDETRGv2:
         min_queries=int(get(config, "model.dynamic_queries.min_queries", 50)),
         query_threshold=float(get(config, "model.dynamic_queries.score_threshold", 0.05)),
         per_token_seed=int(get(config, "model.dynamic_queries.per_token_seed", 1)),
+        query_mode=str(get(config, "model.query_mode", "dynamic")),
     )
 
 
