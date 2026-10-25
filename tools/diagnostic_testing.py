@@ -382,7 +382,9 @@ def load_inputs(args, out: Path):
                       code_sha256={name: sha256(REPO / name) for name in (
                           'src/engine/evaluator.py', 'src/engine/trainer.py', 'src/data/synthetic.py',
                           'src/data/captions.py', 'src/models/queries/dynamic_queries.py',
-                          'src/models/queries/learned_queries.py', 'src/models/mdetr_gv2.py')
+                          'src/models/queries/learned_queries.py', 'src/models/mdetr_gv2.py',
+                          'src/models/transformer/point_decoder.py', 'src/models/heads.py',
+                          'src/losses/criterion.py')
                           if (REPO / name).is_file()})
     return cp, config, train_loader, val_loader, provenance
 
@@ -526,25 +528,23 @@ def collect_pass(model, dataset, device, precision: str, batch_size: int):
                 raise ValueError('Target image ID/filename mapping disagrees with the dataset record.')
             active = torch.nonzero(outputs['query_mask'][b], as_tuple=False).flatten()
             dense_active = torch.nonzero(enc['query_mask'][b], as_tuple=False).flatten()
-            tlogits = enc['pred_token_logits'][b, dense_active]
-            valid_logits = tlogits[:, :-1].masked_fill(~valid[None], torch.finfo(tlogits.dtype).min)
-            p = torch.cat((valid_logits, tlogits[:, -1:]), -1).softmax(-1)
-            ranking = enc['pred_objectness'][b, dense_active].sigmoid() * p[:, :-1].max(-1).values
-            ranked_dense = dense_active[torch.argsort(ranking, descending=True)]
             selected = None
+            stages = {}
+            common = dict(offsets=offsets, valid=valid, caption=caption, target=target,
+                          classes=classes, size=size)
             if query_mode == 'dynamic':
+                tlogits = enc['pred_token_logits'][b, dense_active]
+                valid_logits = tlogits[:, :-1].masked_fill(~valid[None], torch.finfo(tlogits.dtype).min)
+                p = torch.cat((valid_logits, tlogits[:, -1:]), -1).softmax(-1)
+                ranking = enc['pred_objectness'][b, dense_active].sigmoid() * p[:, :-1].max(-1).values
+                ranked_dense = dense_active[torch.argsort(ranking, descending=True)]
                 selected = outputs['selected_encoder_indices'][b, active]
                 if len(set(selected.tolist())) != len(selected):
                     raise ValueError('Active decoder queries reuse an identical dense index.')
-            common = dict(offsets=offsets, valid=valid, caption=caption, target=target,
-                          classes=classes, size=size)
-            stages = {}
-            encoder_stages = [('dense_top300', ranked_dense[:300]), ('dense_top500', ranked_dense[:500])]
-            if selected is not None:
-                encoder_stages.append(('selected_seeds', selected))
-            for name, idx in encoder_stages:
-                stages[name] = pack_stage(enc['pred_boxes'][b, idx], enc['pred_token_logits'][b, idx],
-                                         enc['pred_objectness'][b, idx], query_indices=idx, **common)
+                for name, idx in [('dense_top300', ranked_dense[:300]),
+                                  ('dense_top500', ranked_dense[:500]), ('selected_seeds', selected)]:
+                    stages[name] = pack_stage(enc['pred_boxes'][b, idx], enc['pred_token_logits'][b, idx],
+                                             enc['pred_objectness'][b, idx], query_indices=idx, **common)
             stages['decoder'] = pack_stage(outputs['pred_boxes'][b, active],
                                            outputs['pred_token_logits'][b, active],
                                            outputs['pred_objectness'][b, active] if selected is not None else None,
@@ -635,6 +635,8 @@ def recall_tables(cache: dict):
     stage_rows, per_class = [], []
     for stage_name in records[0]['stages']:
         budgets = (100, 300, None) if stage_name == 'dense_top300' else (*KS, None)
+        if stage_name == 'decoder' and cache.get('query_mode') == 'learned':
+            budgets = (100, None)
         for k in budgets:
             found = np.zeros(len(classes), dtype=int)
             token_covered = cls_covered = 0
@@ -751,6 +753,8 @@ def cmd_analyze(args) -> None:
                 ('phrase_nms_050', 'phrase', .5, 100), ('current_maxDets300', mode, None, 300)]
     has_objectness = all(r['stages']['decoder'].get('objectness') is not None for r in records)
     skipped_variants = [v[0] for v in variants if not has_objectness and v[1] in {'product', 'objectness'}]
+    if cache.get('query_mode') == 'learned':
+        skipped_variants.extend(v[0] for v in variants if v[3] > 100)
     variants = [v for v in variants if v[0] not in skipped_variants]
     for name, mode, nms, cap in tqdm(variants, desc='Cached score tests', unit='test'):
         metrics, categories, _ = coco_eval(gt, export_predictions(records, mode, nms), cap)
@@ -765,9 +769,11 @@ def cmd_analyze(args) -> None:
     per_class = []
     for row in baseline_classes:
         c = row['class_id']
-        per_class.append(dict(**row, validation_objects=lookup[c, 100]['ground_truth'],
-                              R100_global=lookup[c, 100]['recall'], R300_global=lookup[c, 300]['recall'],
-                              R500_global=lookup[c, 500]['recall']))
+        entry = dict(**row, validation_objects=lookup[c, 100]['ground_truth'],
+                     R100_global=lookup[c, 100]['recall'])
+        if cache.get('query_mode') != 'learned':
+            entry.update(R300_global=lookup[c, 300]['recall'], R500_global=lookup[c, 500]['recall'])
+        per_class.append(entry)
     predictions, queries, confidence = prediction_audit(cache)
     direct, _, ev = coco_eval(gt, perfect_predictions(gt), required_cap(gt))
     if direct['AP'] is None or direct['AP'] < .999:

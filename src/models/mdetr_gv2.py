@@ -13,7 +13,7 @@ from .backbone import CSPDarknetBackbone
 from .fusion import VisualPAN
 from .heads import EncoderProposalHead
 from .queries import DynamicQuerySelector
-from .queries.learned_queries import LearnedQueryInitializer
+from .transformer.point_decoder import LearnedPointDecoder
 from .text import FrozenCLIPTextEncoder
 from .transformer import DeformableDecoder, DeformableMultimodalEncoder
 from .transformer.multiscale import flatten_multiscale
@@ -83,14 +83,15 @@ class MDETRGv2(nn.Module):
             rope_base=rope_base,
             rope_scale=rope_scale,
         )
-        self.proposal_head = EncoderProposalHead(d_model)
+        self.proposal_head = EncoderProposalHead(d_model, with_objectness=query_mode == "dynamic")
         self.query_selector = DynamicQuerySelector(
             max_queries=max_queries,
             min_queries=min_queries,
             score_threshold=query_threshold,
             per_token_seed=per_token_seed,
         )
-        self.decoder = DeformableDecoder(
+        decoder_type = LearnedPointDecoder if query_mode == "learned" else DeformableDecoder
+        self.decoder = decoder_type(
             d_model=d_model,
             num_heads=num_heads,
             num_levels=num_feature_levels,
@@ -102,11 +103,6 @@ class MDETRGv2(nn.Module):
             rope_base=rope_base,
             rope_scale=rope_scale,
         )
-        if query_mode == "learned":
-            # Under decoder.* so Phase 2 unfreezes and optimizes both embeddings.
-            # Do not consume extra RNG state for shared Phase 1 initialization.
-            with torch.random.fork_rng(devices=[]):
-                self.decoder.learned_queries = LearnedQueryInitializer(d_model)
 
     def _encode(
         self,
@@ -153,7 +149,8 @@ class MDETRGv2(nn.Module):
             "encoder_outputs": {
                 "pred_boxes": state["proposal_boxes"],
                 "pred_token_logits": state["grounding_logits"],
-                "pred_objectness": state["objectness_logits"],
+                **({"pred_objectness": state["objectness_logits"]}
+                   if state["objectness_logits"] is not None else {}),
                 "query_mask": state["dense_query_mask"],
             },
             "encoder_grounding_aux": [
@@ -203,7 +200,7 @@ class MDETRGv2(nn.Module):
             )
         decoded = self.decoder(
             queries.content,
-            queries.reference_boxes,
+            queries.query_pos if self.query_mode == "learned" else queries.reference_boxes,
             queries.query_mask,
             memory=memory,
             memory_padding_mask=multiscale.padding_mask,
@@ -247,5 +244,5 @@ class MDETRGv2(nn.Module):
             })
         else:
             # Diagnostic provenance, not selected encoder seeds or fake scores.
-            outputs["initial_reference_boxes"] = queries.reference_boxes
+            outputs["initial_reference_points"] = decoded.initial_reference_points
         return outputs

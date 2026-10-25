@@ -70,6 +70,9 @@ def main() -> int:
         ontology_classes=ontology.classes,
         precision=str(get(config, "training.precision", "bf16")),
     )
+    if getattr(model, "query_mode", "dynamic") == "learned":
+        metrics.pop("detection_recall@300", None)
+        metrics.pop("detection_recall@500", None)
     print(json.dumps(metrics, indent=2, sort_keys=True))
     return 0
 

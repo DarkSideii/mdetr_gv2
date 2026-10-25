@@ -1,7 +1,7 @@
-"""Image-independent content and reference boxes for 100 open-vocabulary queries.
+"""The original MDETR-G query convention: learned positions, zero target content.
 
-Only initialization changes. The shared deformable decoder still refines boxes
-and predicts full caption-token distributions; there is no class vocabulary here.
+Spatial points are derived by the decoder's ref_point_head. There is no learned
+content table, 4D anchor table, class vocabulary, or encoder proposal selection.
 """
 from __future__ import annotations
 
@@ -14,19 +14,12 @@ from torch import nn
 @dataclass
 class LearnedQueryBatch:
     content: torch.Tensor
-    reference_boxes: torch.Tensor
+    query_pos: torch.Tensor
     query_mask: torch.Tensor
 
 
 class LearnedQueryInitializer(nn.Module):
-    """Exactly 100 trainable content vectors and normalized cxcywh references.
-
-    References are stored as unconstrained logits and bounded with sigmoid.
-    Their initial centers are uniform in [0.05, 0.95], with width/height 0.1.
-    All 100 queries are active. No proposal scores or caption/class lists are
-    consulted. References are not detached here: the first decoder layer and
-    its auxiliary loss must be able to train the initial boxes.
-    """
+    """Exactly 100 learned query-position embeddings, shared across images."""
 
     num_queries = 100
 
@@ -34,21 +27,14 @@ class LearnedQueryInitializer(nn.Module):
         super().__init__()
         if d_model < 1:
             raise ValueError("d_model must be positive.")
-        self.content = nn.Embedding(self.num_queries, d_model)
-        self.reference_logits = nn.Embedding(self.num_queries, 4)
-        with torch.no_grad():
-            boxes = torch.full((self.num_queries, 4), 0.1)
-            boxes[:, :2].uniform_(0.05, 0.95)
-            self.reference_logits.weight.copy_(torch.logit(boxes))
+        self.query_pos = nn.Embedding(self.num_queries, d_model)
 
     def forward(self, memory: torch.Tensor) -> LearnedQueryBatch:
-        if memory.ndim != 3 or memory.shape[-1] != self.content.embedding_dim:
+        if memory.ndim != 3 or memory.shape[-1] != self.query_pos.embedding_dim:
             raise ValueError("memory must have shape [B,N,d_model].")
-        if memory.device != self.content.weight.device:
+        if memory.device != self.query_pos.weight.device:
             raise ValueError("Query parameters and encoder memory must be on the same device.")
-        batch = memory.shape[0]
-        content = self.content.weight.to(dtype=memory.dtype).unsqueeze(0).expand(batch, -1, -1)
-        boxes = self.reference_logits.weight.sigmoid().to(dtype=memory.dtype)
-        boxes = boxes.unsqueeze(0).expand(batch, -1, -1)
-        active = torch.ones(batch, self.num_queries, dtype=torch.bool, device=memory.device)
-        return LearnedQueryBatch(content, boxes, active)
+        positions = self.query_pos.weight.to(dtype=memory.dtype).unsqueeze(0)
+        positions = positions.expand(memory.shape[0], -1, -1)
+        active = torch.ones(positions.shape[:2], dtype=torch.bool, device=memory.device)
+        return LearnedQueryBatch(torch.zeros_like(positions), positions, active)

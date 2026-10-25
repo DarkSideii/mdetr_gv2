@@ -177,4 +177,5 @@ def build_criterion(config: dict[str, Any]) -> SetCriterion:
         no_object_weight=float(get(config, "loss.no_object_weight", 0.1)),
         token_negative_ratio=float(get(config, "loss.encoder_token_negative_ratio", 3.0)),
         gsiou_gamma=gamma, gsiou_kappa=kappa,
+        encoder_objectness_enabled=get(config, "model.query_mode", "dynamic") == "dynamic",
     )

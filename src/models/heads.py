@@ -29,7 +29,7 @@ class MLP(nn.Module):
 class EncoderProposalHead(nn.Module):
     """Dense foreground confidence and coarse HBB prediction."""
 
-    def __init__(self, d_model: int) -> None:
+    def __init__(self, d_model: int, *, with_objectness: bool = True) -> None:
         super().__init__()
         self.objectness = nn.Linear(d_model, 1)
         foreground_prior = 0.01
@@ -40,6 +40,10 @@ class EncoderProposalHead(nn.Module):
         self.box = MLP(d_model, d_model, 4, 3)
         nn.init.zeros_(self.box.layers[-1].weight)
         nn.init.zeros_(self.box.layers[-1].bias)
+        # Construct shared box weights with the original RNG sequence, then
+        # remove the separate foreground head entirely in learned mode.
+        if not with_objectness:
+            self.objectness = None
 
     @staticmethod
     def inverse_sigmoid(x: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
@@ -50,8 +54,9 @@ class EncoderProposalHead(nn.Module):
         self,
         memory: torch.Tensor,
         base_coordinates: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor | None, torch.Tensor]:
         raw = self.box(memory)
         centers = torch.sigmoid(self.inverse_sigmoid(base_coordinates) + raw[..., :2])
         sizes = torch.sigmoid(raw[..., 2:])
-        return self.objectness(memory).squeeze(-1), torch.cat((centers, sizes), dim=-1)
+        objectness = self.objectness(memory).squeeze(-1) if self.objectness is not None else None
+        return objectness, torch.cat((centers, sizes), dim=-1)

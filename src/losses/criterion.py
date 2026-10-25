@@ -63,10 +63,11 @@ class SetCriterion(nn.Module):
         decoder_l1_weight: float = 5.0, decoder_gsiou_weight: float = 2.0,
         decoder_auxiliary_weight: float = 1.0, no_object_weight: float = 0.1,
         token_negative_ratio: float = 3.0, gsiou_gamma: float = -3.0,
-        gsiou_kappa: float = 16.0,
+        gsiou_kappa: float = 16.0, encoder_objectness_enabled: bool = True,
     ) -> None:
         super().__init__()
         self.matcher, self.image_size = matcher, image_size
+        self.encoder_objectness_enabled = bool(encoder_objectness_enabled)
         weights = {
             "encoder_token_weight": encoder_token_weight,
             "encoder_intermediate_token_weight": encoder_intermediate_token_weight,
@@ -192,7 +193,8 @@ class SetCriterion(nn.Module):
             )
             losses.update(encoder_losses)
             matches["encoder"] = indices
-            losses["encoder_objectness"] = self._objectness_loss(encoder, indices)
+            if self.encoder_objectness_enabled:
+                losses["encoder_objectness"] = self._objectness_loss(encoder, indices)
             intermediate_total = self._zero(outputs)
             for index, layer_output in enumerate(outputs.get("encoder_grounding_aux", [])):
                 key = f"encoder_layer_{index}_token"
@@ -200,7 +202,7 @@ class SetCriterion(nn.Module):
                 intermediate_total = intermediate_total + self.encoder_intermediate_token_weight * losses[key]
             encoder_total = scales.encoder * (
                 self.encoder_token_weight * losses["encoder_token"] + intermediate_total
-                + self.encoder_objectness_weight * losses["encoder_objectness"]
+                + self.encoder_objectness_weight * losses.get("encoder_objectness", 0.0)
                 + self.encoder_l1_weight * losses["encoder_l1"]
                 + self.encoder_gsiou_weight * losses["encoder_gsiou"]
             )
