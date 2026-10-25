@@ -48,10 +48,13 @@ class MDETRGv2(nn.Module):
         query_threshold: float,
         per_token_seed: int,
         query_mode: str = "dynamic",
+        num_queries: int = 100,
     ) -> None:
         super().__init__()
         if query_mode not in {"dynamic", "learned"}:
             raise ValueError("query_mode must be dynamic or learned.")
+        if isinstance(num_queries, bool) or not isinstance(num_queries, int) or num_queries < 1:
+            raise ValueError("num_queries must be a positive integer.")
         self.query_mode = query_mode
         if num_feature_levels != 3:
             raise ValueError("MDETR-Gv2 only supports P3/P4/P5.")
@@ -92,6 +95,7 @@ class MDETRGv2(nn.Module):
         )
         decoder_type = LearnedPointDecoder if query_mode == "learned" else DeformableDecoder
         self.decoder = decoder_type(
+            **({"num_queries": num_queries} if query_mode == "learned" else {}),
             d_model=d_model,
             num_heads=num_heads,
             num_levels=num_feature_levels,

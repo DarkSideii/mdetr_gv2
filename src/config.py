@@ -92,6 +92,9 @@ def validate_config(config: dict[str, Any]) -> None:
     query_mode = get(config, "model.query_mode", "dynamic")
     if query_mode not in ("dynamic", "learned"):
         raise ConfigError("model.query_mode must be dynamic or learned.")
+    num_queries = get(config, "model.num_queries", 100)
+    if isinstance(num_queries, bool) or not isinstance(num_queries, int) or num_queries < 1:
+        raise ConfigError("model.num_queries must be a positive integer.")
 
     fraction = float(get(config, "data.holdout.fraction", 0.10))
     if not math.isfinite(fraction) or not 0 < fraction < 1:

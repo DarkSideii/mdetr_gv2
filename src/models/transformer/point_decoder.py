@@ -99,14 +99,14 @@ class PointDecoderLayer(nn.Module):
 
 
 class LearnedPointDecoder(nn.Module):
-    """100 positional queries; refine sampling XY, predict separate full boxes."""
+    """Learned positional queries; refine sampling XY, predict separate full boxes."""
 
     query_design = "mdetr_g_2d_v2"
 
     def __init__(self, *, d_model: int, num_heads: int, num_levels: int,
                  cross_points: int, num_layers: int, dim_feedforward: int,
                  dropout: float, position_mode: str, rope_base: float,
-                 rope_scale: float) -> None:
+                 rope_scale: float, num_queries: int = 100) -> None:
         super().__init__()
         if num_layers < 1:
             raise ValueError("num_layers must be positive.")
@@ -127,7 +127,7 @@ class LearnedPointDecoder(nn.Module):
         for head in self.refine_heads:
             nn.init.zeros_(head.weight)
             nn.init.zeros_(head.bias)
-        self.learned_queries = LearnedQueryInitializer(d_model)
+        self.learned_queries = LearnedQueryInitializer(d_model, num_queries=num_queries)
 
     def forward(self, query: torch.Tensor, query_pos: torch.Tensor, query_mask: torch.Tensor, *,
                 memory: torch.Tensor, memory_padding_mask: torch.Tensor,

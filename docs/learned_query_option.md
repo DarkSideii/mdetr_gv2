@@ -7,23 +7,37 @@ It retains Gv2's multimodal encoder, deformable RoPE, predicted-phrase fusion,
 open-vocabulary token supervision and L1/GSIoU matching and box losses.
 It does not replace the model with original DETR's global-attention decoder.
 
-There is still exactly one architecture setting:
+There is still one architecture-mode switch, plus a query-count hyperparameter:
 
 ```yaml
 model:
-  query_mode: dynamic  # default; or learned
+  query_mode: learned  # dynamic remains the default when omitted
+  num_queries: 100     # positive integer; learned mode only
 ```
 
-The CLI accepts `--set model.query_mode=learned`. No matching-mode or reference-
-dimension flag is introduced. Dynamic mode and its old checkpoints are retained.
+The CLI accepts the same settings:
+
+```bash
+--set model.query_mode=learned --set model.num_queries=200
+```
+
+`model.num_queries` defaults to 100. It sets the number of learned positional
+embeddings and active decoder slots; all query masks, 2D references, boxes and
+auxiliary outputs follow this count. For example, 100, 200 and 300 are supported
+without source changes. Zero, negative, fractional and boolean values are rejected.
+A query is not a class: increasing this setting changes detection capacity, not
+the open-vocabulary token distribution. It also increases decoder computation.
+Dynamic mode ignores this value and retains its existing
+`model.dynamic_queries.min_queries` / `max_queries` / threshold settings.
+No matching-mode or reference-dimension flag is introduced.
 
 ## What changed from the first experimental commit
 
 | Component | `dynamic` (unchanged) | `learned` (revised) |
 |---|---|---|
-| Active decoder queries | Existing variable count, padded to configured cap | Exactly 100 |
+| Active decoder queries | Existing variable count, padded to configured cap | `model.num_queries` (default 100) |
 | Starting content | Selected encoder features | Zeros |
-| Query positions | Existing reference-position path | 100 learned positional embeddings |
+| Query positions | Existing reference-position path | Configured number of learned positional embeddings |
 | Starting spatial references | Selected 4D proposal boxes | `sigmoid(ref_point_head(query_pos))`, 2D XY |
 | Inter-layer references | Iteratively refined full boxes | Differentiably refined XY points |
 | Output boxes | Existing reference-relative box heads | Shared full `cxcywh` head, sigmoid, separate from XY |
@@ -35,11 +49,11 @@ dimension flag is introduced. Dynamic mode and its old checkpoints are retained.
 The old learned content table and separate 100-by-4 reference-logit table are
 removed. This revision changes query initialization AND reference/refinement
 semantics, and removes an encoder training objective. It is no longer a pure
-query-source ablation; report those differences with the 100-vs-up-to-500 budget.
+query-source ablation; report those differences and the actual query budgets.
 
 ## Decoder flow
 
-`LearnedQueryInitializer` holds only `query_pos = nn.Embedding(100, d_model)`.
+`LearnedQueryInitializer` holds `query_pos = nn.Embedding(num_queries, d_model)`.
 It expands those positions across the batch and supplies `zeros_like(query_pos)`
 as target content. The initial XY references come from a learned linear map of
 query positions followed by sigmoid. They are not predicted encoder proposals.
@@ -109,12 +123,13 @@ loss diagnostics. Seed-relative gains are not applicable and are absent.
 
 Dynamic reporting and selection are unchanged: Phase 1 still uses grounded seed
 Recall@500 (or the configured maximum K), and Phases 2/3 use AP.
-For learned mode, redundant final detection Recall@300/@500 fields are removed
-from standard validation/evaluation and diagnostic reports. Recall@100 remains
-an optional final-detection diagnostic (custom IoU-0.5 one-to-one recall, NOT COCO
-AR). Encoder proposal Recall@K is not a learned-model checkpoint criterion.
-Per-class AP remains in the separate diagnostic analysis, not automatically in
-the main training CSV. No new COCO AR field is introduced by this revision.
+Learned-mode reporting retains final detection Recall@100, not Recall@300/@500.
+This is custom IoU-0.5 one-to-one recall, NOT COCO AR. Increasing num_queries does
+not change that reporting budget or COCO AP's standard maxDets=100 setting.
+When num_queries exceeds 100, Recall@100 measures the top 100 scored predictions,
+not every output slot. Encoder proposal Recall@K is not a learned-model
+checkpoint criterion. Per-class AP remains in the separate diagnostic analysis,
+not automatically in the main training CSV. No new COCO AR field is introduced.
 
 ## Scheduler and data (unchanged)
 
@@ -158,7 +173,7 @@ Use a separate output directory.
 The existing `collect`, `analyze` and `visualize` commands support both modes.
 Learned caches contain final decoder predictions, not fabricated dense ranked
 encoder stages or selected seeds. `objectness` is absent/None. Legacy product
-and objectness-only scoring tests, plus redundant maxDets300 tests, are skipped
+and objectness-only scoring tests and maxDets300 tests remain skipped
 and recorded as unavailable. Learned per-class reports retain R100 only.
 Scoring remains decoder phrase probability with no-object in the denominator;
 no NMS is added to standard evaluation. NMS remains a diagnostic-only probe.
@@ -166,9 +181,13 @@ no NMS is added to standard evaluation. NMS remains a diagnostic-only probe.
 ## Tests
 
 ```bash
-python -m pytest -q tests/test_query_modes.py
+python -m pytest -q tests/test_num_queries.py tests/test_query_modes.py
 python -m pytest -q
 ```
+
+The query-count tests cover the YAML/CLI-to-decoder path, defaults, invalid values,
+custom-count shapes and gradients, dynamic-mode isolation and a nondefault-count
+checkpoint round trip, using explicit lightweight substitutes for heavy modules.
 
 The focused suite exercises actual query, point-decoder, phrase-fusion,
 Hungarian/GSIoU/loss, checkpoint and reporting code with explicit small backbone,

@@ -19,14 +19,15 @@ class LearnedQueryBatch:
 
 
 class LearnedQueryInitializer(nn.Module):
-    """Exactly 100 learned query-position embeddings, shared across images."""
+    """Configurable learned query-position embeddings, shared across images."""
 
-    num_queries = 100
-
-    def __init__(self, d_model: int) -> None:
+    def __init__(self, d_model: int, num_queries: int = 100) -> None:
         super().__init__()
         if d_model < 1:
             raise ValueError("d_model must be positive.")
+        if isinstance(num_queries, bool) or not isinstance(num_queries, int) or num_queries < 1:
+            raise ValueError("num_queries must be a positive integer.")
+        self.num_queries = num_queries
         self.query_pos = nn.Embedding(self.num_queries, d_model)
 
     def forward(self, memory: torch.Tensor) -> LearnedQueryBatch:
