@@ -135,9 +135,7 @@ real holdout and keep final test images out of training/selection.
 ## Checkpoint compatibility
 
 Old dynamic checkpoints still load strictly in dynamic mode. New 2D learned
-checkpoints load strictly in learned mode. The earlier 4D learned checkpoints
-are incompatible with the new decoder and CANNOT resume or evaluate as 2D.
-No files are deleted or rewritten: use the earlier commit to evaluate them.
+checkpoints load strictly in learned mode.
 
 An explicit `--init-checkpoint` from `encoder_pretrain` into a fresh
 `decoder_handoff` can transfer encoder weights across designs. It loads ALL
@@ -153,7 +151,7 @@ head. Trained Phase 2/3 checkpoints cannot use the cross-design exception.
 For the clean objectness-free experiment, start a fresh learned Phase 1. Reusing
 a dynamic Phase 1 is supported as a controlled warm start, but its encoder HAS
 previously received objectness supervision; disclose that in the comparison.
-Use a separate output directory and do not resume old 4D learned runs.
+Use a separate output directory.
 
 ## Diagnostics
 
