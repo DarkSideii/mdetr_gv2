@@ -23,7 +23,6 @@ from ..data.phrase_token_targets import build_batch_token_targets
 from ..losses.box_ops import box_cxcywh_to_xyxy, box_iou
 from ..losses.criterion import LossScales, SetCriterion
 from ..utils import move_targets_to_device
-from ..utils.query_checkpoint import load_query_model_state
 from .evaluator import CocoHBBAccumulator
 from .optim import WarmupStepPhaseScheduler, build_optimizer, build_scheduler
 
@@ -71,8 +70,6 @@ class _MetricAccumulator:
 
     def means(self) -> dict[str, float]:
         result = {name: self.sums[name] / self.counts[name] for name in self.sums if self.counts[name] > 0}
-        if "encoder_objectness_positive" in result and "encoder_objectness_negative" in result:
-            result["encoder_objectness_gap"] = result["encoder_objectness_positive"] - result["encoder_objectness_negative"]
         return result
 
 
@@ -192,71 +189,20 @@ def _add_encoder_metrics(accumulator, *, outputs, targets, token_targets, valid_
         accumulator.add_sum("encoder_coarse_iou", iou.sum(), iou.numel())
 
 
-def _add_objectness_metrics(accumulator, encoder, indices):
-    probabilities = encoder["pred_objectness"].sigmoid()
-    for b, (source, _) in enumerate(indices):
-        valid = encoder["query_mask"][b]
-        positive = torch.zeros_like(valid)
-        positive[source] = True
-        positive &= valid
-        for key, mask in (("positive", positive), ("negative", valid & ~positive)):
-            if mask.any():
-                accumulator.add_sum(f"encoder_objectness_{key}", probabilities[b][mask].sum(), int(mask.sum()))
-
-
 def _grounding_scores(outputs, valid_token_mask):
     return _token_probabilities(outputs["pred_token_logits"], valid_token_mask).max(-1)
 
 
-def _add_seed_recalls(accumulator, *, encoder, targets, token_targets, valid_token_mask, topk_values, iou_threshold):
-    confidence, token_id = _grounding_scores(encoder, valid_token_mask)
-    scores = encoder["pred_objectness"].sigmoid() * confidence
-    for b, target in enumerate(targets):
-        n = len(target["boxes"])
-        if not n:
-            continue
-        valid = torch.nonzero(encoder["query_mask"][b], as_tuple=False).flatten()
-        ranked = valid[torch.argsort(scores[b, valid], descending=True)]
-        boxes = box_cxcywh_to_xyxy(target["boxes"].to(scores.device))
-        masks = token_targets[b].to(scores.device, dtype=torch.bool)
-        for k in topk_values:
-            chosen = ranked[:k]
-            iou, _ = box_iou(box_cxcywh_to_xyxy(encoder["pred_boxes"][b, chosen]), boxes)
-            token_hit = masks[:, token_id[b, chosen]].transpose(0, 1)
-            found = ((iou >= iou_threshold) & token_hit).any(0)
-            accumulator.add_sum(f"seed_grounded_recall@{k}", found.float().sum(), n)
-
-
-def _add_decoder_improvement_metrics(accumulator, *, outputs, targets, token_targets, valid_token_mask, decoder_indices):
-    final_p = _token_probabilities(outputs["pred_token_logits"], valid_token_mask)
-    if "initial_reference_points" in outputs:
-        # Learned queries have no corresponding encoder seed. Report their final
-        # grounding and box quality; do not fabricate seed-relative gains.
-        for b, (source, destination) in enumerate(decoder_indices):
-            if not source.numel():
-                continue
-            mass, _ = _matched_span_values(final_p, token_targets, b, source, destination)
-            iou = _aligned_box_iou(outputs["pred_boxes"][b, source],
-                                   targets[b]["boxes"].to(final_p.device)[destination])
-            accumulator.add_sum("decoder_span_mass", mass.sum(), mass.numel())
-            accumulator.add_sum("decoder_box_iou", iou.sum(), iou.numel())
-        return
-    seed_p = _token_probabilities(outputs["selected_encoder_token_logits"], valid_token_mask)
+def _add_decoder_metrics(accumulator, *, outputs, targets, token_targets, valid_token_mask, decoder_indices):
+    probabilities = _token_probabilities(outputs["pred_token_logits"], valid_token_mask)
     for b, (source, destination) in enumerate(decoder_indices):
         if not source.numel():
             continue
-        seed_mass, _ = _matched_span_values(seed_p, token_targets, b, source, destination)
-        final_mass, _ = _matched_span_values(final_p, token_targets, b, source, destination)
-        dense = outputs["selected_encoder_indices"][b, source]
-        seed_boxes = outputs["encoder_outputs"]["pred_boxes"][b, dense]
-        final_boxes = outputs["pred_boxes"][b, source]
-        truth = targets[b]["boxes"].to(final_boxes.device)[destination]
-        seed_iou, final_iou = _aligned_box_iou(seed_boxes, truth), _aligned_box_iou(final_boxes, truth)
-        for name, value in (("seed_box_iou", seed_iou), ("decoder_box_iou", final_iou),
-                            ("decoder_box_iou_gain", final_iou - seed_iou),
-                            ("seed_span_mass", seed_mass), ("decoder_span_mass", final_mass),
-                            ("decoder_span_mass_gain", final_mass - seed_mass)):
-            accumulator.add_sum(name, value.sum(), value.numel())
+        mass, _ = _matched_span_values(probabilities, token_targets, b, source, destination)
+        iou = _aligned_box_iou(outputs["pred_boxes"][b, source],
+                               targets[b]["boxes"].to(probabilities.device)[destination])
+        accumulator.add_sum("decoder_span_mass", mass.sum(), mass.numel())
+        accumulator.add_sum("decoder_box_iou", iou.sum(), iou.numel())
 
 
 def _add_decoder_recalls(accumulator, *, outputs, targets, token_targets, valid_token_mask, iou_threshold):
@@ -274,28 +220,21 @@ def _add_decoder_recalls(accumulator, *, outputs, targets, token_targets, valid_
         accumulator.add_sum("decoder_grounded_recall", ((iou >= iou_threshold) & token_hit).any(0).float().sum(), n)
 
 
-def _collect_batch_metrics(accumulator, *, outputs, targets, criterion, topk_values, iou_threshold,
+def _collect_batch_metrics(accumulator, *, outputs, targets, criterion, iou_threshold,
                            phase=None, matches=None):
     phase_name = phase.name if phase is not None else "joint"
     token_targets = build_batch_token_targets(targets, outputs["text_offsets"], outputs["valid_token_mask"])
-    encoder = outputs["encoder_outputs"]
     if phase_name in {"encoder_pretrain", "joint", "localization"}:
+        encoder = outputs["encoder_outputs"]
         indices = (matches["encoder"] if matches is not None and "encoder" in matches
                    else criterion.matcher(encoder, targets, token_targets))
         _add_encoder_metrics(accumulator, outputs=encoder, targets=targets, token_targets=token_targets,
                              valid_token_mask=outputs["valid_token_mask"], indices=indices)
-        if "pred_objectness" in encoder:
-            _add_seed_recalls(accumulator, encoder=encoder, targets=targets, token_targets=token_targets,
-                              valid_token_mask=outputs["valid_token_mask"], topk_values=topk_values,
-                              iou_threshold=iou_threshold)
-            if phase_name in {"joint", "localization"}:
-                _add_objectness_metrics(accumulator, encoder, indices)
     if all(k in outputs for k in ("pred_boxes", "pred_token_logits", "query_mask")):
         indices = (matches["decoder"] if matches is not None and "decoder" in matches
                    else criterion.matcher(outputs, targets, token_targets))
-        _add_decoder_improvement_metrics(accumulator, outputs=outputs, targets=targets,
-                                         token_targets=token_targets, valid_token_mask=outputs["valid_token_mask"],
-                                         decoder_indices=indices)
+        _add_decoder_metrics(accumulator, outputs=outputs, targets=targets, token_targets=token_targets,
+                             valid_token_mask=outputs["valid_token_mask"], decoder_indices=indices)
         _add_decoder_recalls(accumulator, outputs=outputs, targets=targets, token_targets=token_targets,
                             valid_token_mask=outputs["valid_token_mask"], iou_threshold=iou_threshold)
 
@@ -308,7 +247,7 @@ def _add_loss_metrics(accumulator, losses):
 
 @torch.no_grad()
 def validation_summary(model, criterion, loader, device, precision, phase, loss_scales, *,
-                       topk_values, iou_threshold, image_size, ontology_classes) -> dict[str, float]:
+                       iou_threshold, image_size, ontology_classes) -> dict[str, float]:
     model.eval()
     accumulator = _MetricAccumulator()
     coco = (CocoHBBAccumulator(image_size=image_size, ontology_classes=ontology_classes,
@@ -320,7 +259,7 @@ def validation_summary(model, criterion, loader, device, precision, phase, loss_
             losses = criterion(outputs, targets, loss_scales=loss_scales, return_matches=True)
         _add_loss_metrics(accumulator, losses)
         _collect_batch_metrics(accumulator, outputs=outputs, targets=targets, criterion=criterion,
-                               topk_values=topk_values, iou_threshold=iou_threshold, phase=phase,
+                               iou_threshold=iou_threshold, phase=phase,
                                matches=losses.get("_matches"))
         if coco is not None:
             coco.update(outputs=outputs, targets=targets, captions=captions)
@@ -328,10 +267,6 @@ def validation_summary(model, criterion, loader, device, precision, phase, loss_
     metrics["val_loss"] = metrics.get("val_loss_total", 0.0)
     if coco is not None:
         metrics.update(coco.compute(silent=True))
-    if getattr(model, "query_mode", "dynamic") == "learned":
-        # All learned predictions fit in 100 slots; larger budgets are redundant.
-        metrics.pop("detection_recall@300", None)
-        metrics.pop("detection_recall@500", None)
     return metrics
 
 
@@ -340,57 +275,38 @@ def _metric_line(label, metrics, keys):
     return f"{label}: {' '.join(values)}" if values else None
 
 
-def _phase_metric_lines(metrics, phase, topk_values) -> list[str]:
-    seed_keys = [f"seed_grounded_recall@{k}" for k in topk_values]
-    coco_keys = ["AP", "AP50", "AP75", "APS", "APM", "APL"]
+def _phase_metric_lines(metrics, phase) -> list[str]:
+    encoder = ["encoder_span_mass", "encoder_coarse_iou"]
+    decoder = ["decoder_box_iou", "decoder_span_mass", "decoder_grounded_recall"]
+    encoder_losses = ["val_encoder_token", "val_encoder_l1", "val_encoder_gsiou"]
+    decoder_losses = ["val_decoder_token", "val_decoder_l1", "val_decoder_gsiou"]
     if phase.name == "encoder_pretrain":
-        groups = [("encoder", ["encoder_span_mass", "encoder_coarse_iou", *seed_keys])]
-        if not any(k in metrics for k in seed_keys):
-            groups.append(("encoder losses", ["val_encoder_token", "val_encoder_l1", "val_encoder_gsiou"]))
+        groups = [("encoder", encoder), ("encoder losses", encoder_losses)]
     elif phase.name == "decoder_handoff":
-        groups = [("decoder", ["decoder_box_iou", "decoder_box_iou_gain", "decoder_span_mass_gain",
-                               "decoder_grounded_recall", "AP"])]
-        if "decoder_box_iou_gain" not in metrics and "decoder_span_mass" in metrics:
-            groups[0][1].insert(1, "decoder_span_mass")
-    elif phase.name == "joint":
-        groups = [
-            ("losses", ["val_encoder_token", "val_encoder_objectness", "val_encoder_l1", "val_encoder_gsiou",
-                        "val_decoder_token", "val_decoder_l1", "val_decoder_gsiou"]),
-            ("encoder safeguards", ["encoder_span_mass", "encoder_coarse_iou", "encoder_objectness_gap", *seed_keys]),
-            ("decoder", ["seed_box_iou", "decoder_box_iou", "decoder_box_iou_gain", "seed_span_mass",
-                         "decoder_span_mass", "decoder_span_mass_gain", "decoder_grounded_recall"]),
-            ("COCO HBB", coco_keys),
-        ]
+        groups = [("decoder", [*decoder, "AP"])]
     else:
-        groups = [("localization losses", ["val_decoder_l1", "val_decoder_gsiou"]),
-                  ("localization", ["seed_box_iou", "decoder_box_iou", "decoder_box_iou_gain", "decoder_box_recall"]),
-                  ("COCO HBB", coco_keys),
-                  ("grounding safeguards", [*seed_keys, "decoder_span_mass"])]
-    if phase.coco_eval:
-        groups.append(("final detections", ["detection_recall@100", "detection_recall@300", "detection_recall@500"]))
+        groups = [("losses", [*encoder_losses, *decoder_losses]),
+                  ("encoder", encoder), ("decoder", decoder),
+                  ("COCO HBB", ["AP", "AP50", "AP75", "APS", "APM", "APL"]),
+                  ("final detections", ["detection_recall@100"])]
     return [line for label, keys in groups if (line := _metric_line(label, metrics, keys)) is not None]
 
 
-def _reported_metrics(metrics, phase, topk_values) -> dict[str, float]:
+def _reported_metrics(metrics, phase) -> dict[str, float]:
     if phase.name == "encoder_pretrain":
         keys = ["val_loss", "encoder_span_mass", "encoder_coarse_iou",
-                *[f"seed_grounded_recall@{k}" for k in topk_values]]
-        if not any(k.startswith("seed_grounded_recall@") for k in metrics):
-            keys.extend(k for k in metrics if k.startswith("val_encoder_"))
+                *(k for k in metrics if k.startswith("val_encoder_"))]
     elif phase.name == "decoder_handoff":
-        keys = ["val_loss", "decoder_box_iou", "decoder_box_iou_gain", "decoder_span_mass_gain", "decoder_grounded_recall", "AP"]
-        if "decoder_box_iou_gain" not in metrics and "decoder_span_mass" in metrics:
-            keys.append("decoder_span_mass")
+        keys = ["val_loss", "decoder_box_iou", "decoder_span_mass", "decoder_grounded_recall", "AP"]
     else:
         return dict(metrics)
     return {key: metrics[key] for key in keys if key in metrics}
 
 
-def _primary_metric(metrics, phase, topk_values, *, query_mode="dynamic") -> tuple[str, float]:
-    if query_mode == "learned" and phase.name == "encoder_pretrain":
+def _primary_metric(metrics, phase) -> tuple[str, float]:
+    if phase.name == "encoder_pretrain":
         return "negative_val_loss", -metrics["val_loss"]
-    key = {"encoder_pretrain": f"seed_grounded_recall@{max(topk_values)}",
-           "decoder_handoff": "AP", "joint": "AP", "localization": "AP75"}[phase.name]
+    key = "AP75" if phase.name == "localization" else "AP"
     return (key, metrics[key]) if key in metrics else ("negative_val_loss", -metrics["val_loss"])
 
 
@@ -409,14 +325,13 @@ def _write_metrics_csv(path: Path, row: dict[str, Any]) -> None:
         writer.writerow(row)
 
 
-def _load_model_checkpoint(model, criterion, checkpoint_path: Path, expected_data_split,
-                           *, allow_phase1_handoff: bool = False) -> dict[str, Any]:
+def _load_model_checkpoint(model, criterion, checkpoint_path: Path, expected_data_split) -> dict[str, Any]:
     if not checkpoint_path.is_file():
         raise FileNotFoundError(f"Checkpoint does not exist: {checkpoint_path}")
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     check_checkpoint_split(checkpoint, expected_data_split)
-    load_query_model_state(model, checkpoint, allow_phase1_handoff=allow_phase1_handoff)
-    criterion.load_state_dict(checkpoint.get("criterion", {}), strict=False)
+    model.load_state_dict(checkpoint["model"], strict=True)
+    criterion.load_state_dict(checkpoint.get("criterion", {}), strict=True)
     return checkpoint
 
 
@@ -448,8 +363,8 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
             raise ValueError("Resume checkpoint belongs to a different phase.")
         if (phase.name == "decoder_handoff"
                 and resume_checkpoint.get("primary_metric", {}).get("name") != "AP"):
-            raise ValueError("This Phase 2 checkpoint was not selected by AP. "
-                             "Start a fresh Phase 2 run instead of resuming its recall best_value.")
+            raise ValueError("Checkpoint selection metric differs. "
+                             "Start a fresh Phase 2 run.")
         start_epoch = int(resume_checkpoint.get("phase_epoch", -1)) + 1
         global_step = int(resume_checkpoint.get("global_step", 0))
         best_value = float(resume_checkpoint.get("best_value", float("-inf")))
@@ -459,10 +374,7 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
         resolved_init = (Path(init_checkpoint).expanduser().resolve() if init_checkpoint else
                          output_root / previous / "checkpoint_best.pt" if previous else None)
         if resolved_init is not None:
-            _load_model_checkpoint(
-                model, criterion, resolved_init, data_split,
-                allow_phase1_handoff=phase.name == "decoder_handoff",
-            )
+            _load_model_checkpoint(model, criterion, resolved_init, data_split)
             initialization_source = str(resolved_init)
     model.train()
     criterion.train()
@@ -493,7 +405,6 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
         raise ValueError(f"Phase {phase.name} already completed {start_epoch}/{phase.epochs} epochs.")
     phase_output.mkdir(parents=True, exist_ok=True)
     clip_norm, print_every = float(get(config, "training.gradient_clip_norm", 0.1)), int(get(config, "training.print_every", 20))
-    topk_values = tuple(int(k) for k in get(config, "training.metrics.seed_topk", [100, 200, 300, 500]))
     threshold = float(get(config, "training.metrics.iou_threshold", 0.5))
     image_size = int(get(config, "data.image_size", 704))
     ontology = get_ontology(str(get(config, "data.dataset_type")))
@@ -510,7 +421,6 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
     print(f"decoder={'on' if phase.run_decoder else 'off'} encoder_trainable={phase.encoder_trainable} "
           f"decoder_trainable={phase.decoder_trainable} "
           f"coco_eval={phase.coco_eval or phase.name == 'decoder_handoff'}")
-    print(f"query_mode={getattr(model, 'query_mode', 'dynamic')}")
     metrics_path = phase_output / "metrics.csv"
     if resume is None and metrics_path.exists():
         metrics_path.unlink()
@@ -560,16 +470,14 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
                 print(f"{phase.label} | Epoch {epoch + 1}/{phase.epochs} | Batch {batch_index + 1}/{len(train_loader)} "
                       f"| loss={running_loss / (batch_index + 1):.4f}")
         metrics = validation_summary(model, criterion, val_loader, device, precision, phase, loss_scales,
-                                     topk_values=topk_values, iou_threshold=threshold, image_size=image_size,
+                                     iou_threshold=threshold, image_size=image_size,
                                      ontology_classes=ontology.classes)
         elapsed, train_mean = time.time() - epoch_start, running_loss / max(1, len(train_loader))
-        primary_name, primary_value = _primary_metric(
-            metrics, phase, topk_values, query_mode=getattr(model, "query_mode", "dynamic"),
-        )
-        reported = _reported_metrics(metrics, phase, topk_values)
+        primary_name, primary_value = _primary_metric(metrics, phase)
+        reported = _reported_metrics(metrics, phase)
         print(f"\n{phase.label} | Epoch {epoch + 1}/{phase.epochs} | train_loss={train_mean:.4f} "
               f"val_loss={metrics['val_loss']:.4f} seconds={elapsed:.1f}")
-        for line in _phase_metric_lines(metrics, phase, topk_values):
+        for line in _phase_metric_lines(metrics, phase):
             print(line)
         _write_metrics_csv(metrics_path, {"phase": phase.name, "epoch": epoch + 1, "phase_epochs": phase.epochs,
                                          "train_loss": train_mean, "seconds": elapsed, "primary_metric": primary_name,
@@ -585,7 +493,7 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
             "best_value": best_value, "validation_metrics": reported,
             "primary_metric": {"name": primary_name, "value": primary_value},
             "initialization_source": initialization_source, "config": config,
-            "query_design": getattr(getattr(model, "decoder", None), "query_design", "dynamic"),
+            "query_design": "mdetr_g_2d_v2",
         }
         torch.save(checkpoint, phase_output / "checkpoint_last.pt")
         if improved:

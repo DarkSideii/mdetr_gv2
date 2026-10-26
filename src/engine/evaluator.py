@@ -1,6 +1,4 @@
-"""Map caption-token probabilities to evaluation categories and accumulate HBB predictions. Compute
-COCO AP and separate one-to-one detection recall without NMS.
-"""
+"""Caption-phrase COCO evaluation and confidence-ranked one-to-one recall."""
 from __future__ import annotations
 
 import io
@@ -38,14 +36,14 @@ def detection_recalls(
     ground_truth: dict[str, Any], predictions: list[dict[str, Any]],
     *, iou_threshold: float = 0.5,
 ) -> dict[str, float]:
-    """Class-aware one-to-one recall, global top-K per image; not COCO AR."""
+    """Global top-100, class-aware one-to-one recall at one IoU threshold; not COCO AR."""
     gt_by_image, pred_by_image = defaultdict(list), defaultdict(list)
     for gt in ground_truth["annotations"]:
         if not gt.get("iscrowd", 0) and not gt.get("ignore", 0):
             gt_by_image[gt["image_id"]].append(gt)
     for prediction in predictions:
         pred_by_image[prediction["image_id"]].append(prediction)
-    hits, total = {100: 0, 300: 0, 500: 0}, 0
+    hits = total = 0
     for image_id, truth in gt_by_image.items():
         total += len(truth)
         boxes = np.array([item["bbox"] for item in truth], dtype=np.float64)
@@ -53,8 +51,8 @@ def detection_recalls(
         area = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
         labels = np.array([item["category_id"] for item in truth])
         used = np.zeros(len(truth), dtype=bool)
-        ranked = sorted(pred_by_image[image_id], key=lambda item: -item["score"])[:500]
-        for rank, prediction in enumerate(ranked, 1):
+        ranked = sorted(pred_by_image[image_id], key=lambda item: -item["score"])[:100]
+        for prediction in ranked:
             x, y, w, h = prediction["bbox"]
             wh = np.maximum(0.0, np.minimum(boxes[:, 2:], [x + w, y + h])
                             - np.maximum(boxes[:, :2], [x, y]))
@@ -62,15 +60,13 @@ def detection_recalls(
             overlap = intersection / np.maximum(area + max(0.0, w) * max(0.0, h) - intersection, 1e-12)
             eligible = (~used) & (labels == prediction["category_id"]) & (overlap >= iou_threshold)
             if eligible.any():
-                target = int(np.where(eligible, overlap, -1.0).argmax())
-                used[target] = True
-                for k in hits:
-                    hits[k] += int(rank <= k)
-    return {f"detection_recall@{k}": hits[k] / total if total else 0.0 for k in hits}
+                used[int(np.where(eligible, overlap, -1.0).argmax())] = True
+                hits += 1
+    return {"detection_recall@100": hits / total if total else 0.0}
 
 
 class CocoHBBAccumulator:
-    """Caption-class scoring for evaluation; the detector receives no ontology."""
+    """Map token predictions to categories only for evaluation, outside the model."""
 
     def __init__(
         self, *, image_size: int, ontology_classes: Sequence[str], iou_threshold: float = 0.5,
@@ -94,7 +90,7 @@ class CocoHBBAccumulator:
         required = ("pred_token_logits", "pred_boxes", "query_mask", "text_offsets", "valid_token_mask")
         if not all(key in outputs for key in required):
             raise ValueError("COCO evaluation requires full decoder outputs.")
-        # Keep the no-object logit in the denominator; do not renormalize foreground tokens.
+        # No-object remains in the softmax denominator.
         probabilities = outputs["pred_token_logits"].float().softmax(-1)
         abs_boxes = normalized_cxcywh_to_absolute_xyxy(outputs["pred_boxes"], self.image_size)
         abs_boxes = abs_boxes.clamp(0, self.image_size - 1)
@@ -166,7 +162,7 @@ def evaluate(
 ) -> dict[str, float]:
     model.eval()
     accumulator = CocoHBBAccumulator(image_size=image_size, ontology_classes=ontology_classes,
-                                     iou_threshold=iou_threshold)
+                                    iou_threshold=iou_threshold)
     for samples, targets, captions in loader:
         samples = samples.to(device)
         targets = move_targets_to_device(targets, device)

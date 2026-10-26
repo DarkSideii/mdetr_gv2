@@ -1,11 +1,4 @@
-"""MDETR-G-style 2D query references with Gv2 deformable RoPE and phrase fusion.
-
-The source query/reference convention is DarkSideii/mdetr_g, transformer.py at
-7b69eb26768b4836a71d7aa4bbf56a015ca05580: zero target content, learned query
-positions, sigmoid(linear(query_pos)) XY points, and differentiable XY refinement.
-Full cxcywh predictions are independent of the sampling references. This is not
-an implementation of original DETR's global image attention.
-"""
+"""Deformable RoPE decoder with learned positions and refined 2D sampling points."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -19,7 +12,11 @@ from ..heads import MLP
 from ..position.reference_position import SineReferenceEmbedding
 from ..queries.learned_queries import LearnedQueryInitializer
 from ...ops import OfficialMultiScaleDeformableAttention, RoPEKeyAwareMultiScaleDeformableAttention
-from .decoder import inverse_sigmoid
+
+
+def inverse_sigmoid(x: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
+    x = x.clamp(min=eps, max=1 - eps)
+    return torch.log(x / (1 - x))
 
 
 @dataclass
@@ -31,7 +28,7 @@ class PointDecoderOutput:
 
 
 class PointDecoderLayer(nn.Module):
-    """Query self-attention, 2D deformable image attention, Gv2 phrase fusion, FFN."""
+    """Query self-attention, point-based image attention, phrase fusion and FFN."""
 
     def __init__(self, *, d_model: int, num_heads: int, num_levels: int,
                  cross_points: int, dim_feedforward: int, dropout: float,
@@ -69,7 +66,7 @@ class PointDecoderLayer(nn.Module):
                 valid_ratios: torch.Tensor, text_tokens: torch.Tensor,
                 valid_token_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if reference_points.shape != (*query.shape[:2], 2):
-            raise ValueError("Learned decoder references must be [B,Q,2], not boxes.")
+            raise ValueError("Decoder references must be [B,Q,2].")
         active = query_mask.unsqueeze(-1).to(query.dtype)
         query = query * active
         positioned = query + query_pos
@@ -99,7 +96,7 @@ class PointDecoderLayer(nn.Module):
 
 
 class LearnedPointDecoder(nn.Module):
-    """Learned positional queries; refine sampling XY, predict separate full boxes."""
+    """Refine attention XY points while predicting independent cxcywh boxes."""
 
     query_design = "mdetr_g_2d_v2"
 
@@ -117,12 +114,9 @@ class LearnedPointDecoder(nn.Module):
         )
         self.layers = nn.ModuleList(deepcopy(prototype) for _ in range(num_layers))
         self.norm = nn.LayerNorm(d_model)
-        # One shared bbox readout, as in MDETR-G. Retain the existing optimizer's
-        # box_heads namespace so these weights use the configured head LR.
+        # Keep the box-head namespace and its configured optimizer learning rate.
         self.box_heads = nn.ModuleList([MLP(d_model, d_model, 4, 3)])
         self.ref_point_head = nn.Linear(d_model, 2)
-        # Only inter-layer transitions need a refinement head. A last-layer XY
-        # update would never be consumed and would have no training gradient.
         self.refine_heads = nn.ModuleList(nn.Linear(d_model, 2) for _ in range(num_layers - 1))
         for head in self.refine_heads:
             nn.init.zeros_(head.weight)
@@ -148,8 +142,6 @@ class LearnedPointDecoder(nn.Module):
             boxes.append(self.box_heads[0](self.norm(query)).sigmoid())
             logits.append(grounding)
             if index < len(self.refine_heads):
-                # Match original MDETR-G: no reference detach between layers.
-                # No width/height is fed back into attention.
                 current = (inverse_sigmoid(current) + self.refine_heads[index](query)).sigmoid()
                 current = current.clamp(1e-5, 1 - 1e-5)
         return PointDecoderOutput(boxes, logits, initial, references)

@@ -128,6 +128,7 @@ def build_evaluation_loader(
 
 def build_model(config: dict[str, Any]) -> MDETRGv2:
     return MDETRGv2(
+        num_queries=get(config, "model.num_queries", 100),
         backbone_name=str(get(config, "model.backbone.name", "cspdarknet53")),
         backbone_pretrained=bool(get(config, "model.backbone.pretrained", True)),
         clip_model_name=str(get(config, "model.text.model_name", "openai/clip-vit-base-patch32")),
@@ -145,12 +146,6 @@ def build_model(config: dict[str, Any]) -> MDETRGv2:
         position_mode=str(get(config, "model.position.mode", "reference_rope")),
         rope_base=float(get(config, "model.position.rope_base", 100.0)),
         rope_scale=float(get(config, "model.position.rope_scale", 88.0)),
-        max_queries=int(get(config, "model.dynamic_queries.max_queries", 500)),
-        min_queries=int(get(config, "model.dynamic_queries.min_queries", 50)),
-        query_threshold=float(get(config, "model.dynamic_queries.score_threshold", 0.05)),
-        per_token_seed=int(get(config, "model.dynamic_queries.per_token_seed", 1)),
-        query_mode=str(get(config, "model.query_mode", "dynamic")),
-        num_queries=get(config, "model.num_queries", 100),
     )
 
 
@@ -168,7 +163,6 @@ def build_criterion(config: dict[str, Any]) -> SetCriterion:
         matcher, image_size=image_size,
         encoder_token_weight=float(get(config, "loss.weights.encoder_token", 2.0)),
         encoder_intermediate_token_weight=float(get(config, "loss.weights.encoder_intermediate_token", 0.5)),
-        encoder_objectness_weight=float(get(config, "loss.weights.encoder_objectness", 2.0)),
         encoder_l1_weight=float(get(config, "loss.weights.encoder_l1", 2.5)),
         encoder_gsiou_weight=float(get(config, "loss.weights.encoder_gsiou", 1.0)),
         decoder_token_weight=float(get(config, "loss.weights.decoder_token", 1.0)),
@@ -178,5 +172,4 @@ def build_criterion(config: dict[str, Any]) -> SetCriterion:
         no_object_weight=float(get(config, "loss.no_object_weight", 0.1)),
         token_negative_ratio=float(get(config, "loss.encoder_token_negative_ratio", 3.0)),
         gsiou_gamma=gamma, gsiou_kappa=kappa,
-        encoder_objectness_enabled=get(config, "model.query_mode", "dynamic") == "dynamic",
     )

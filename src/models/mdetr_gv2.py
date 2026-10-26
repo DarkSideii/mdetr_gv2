@@ -5,17 +5,14 @@ from __future__ import annotations
 
 from typing import Any
 
-import torch
 from torch import nn
 
 from ..data.collate import NestedTensor
 from .backbone import CSPDarknetBackbone
 from .fusion import VisualPAN
-from .heads import EncoderProposalHead
-from .queries import DynamicQuerySelector
-from .transformer.point_decoder import LearnedPointDecoder
+from .heads import EncoderBoxHead
 from .text import FrozenCLIPTextEncoder
-from .transformer import DeformableDecoder, DeformableMultimodalEncoder
+from .transformer import LearnedPointDecoder, DeformableMultimodalEncoder
 from .transformer.multiscale import flatten_multiscale
 
 
@@ -43,19 +40,11 @@ class MDETRGv2(nn.Module):
         position_mode: str,
         rope_base: float,
         rope_scale: float,
-        max_queries: int,
-        min_queries: int,
-        query_threshold: float,
-        per_token_seed: int,
-        query_mode: str = "dynamic",
         num_queries: int = 100,
     ) -> None:
         super().__init__()
-        if query_mode not in {"dynamic", "learned"}:
-            raise ValueError("query_mode must be dynamic or learned.")
         if isinstance(num_queries, bool) or not isinstance(num_queries, int) or num_queries < 1:
             raise ValueError("num_queries must be a positive integer.")
-        self.query_mode = query_mode
         if num_feature_levels != 3:
             raise ValueError("MDETR-Gv2 only supports P3/P4/P5.")
 
@@ -86,16 +75,9 @@ class MDETRGv2(nn.Module):
             rope_base=rope_base,
             rope_scale=rope_scale,
         )
-        self.proposal_head = EncoderProposalHead(d_model, with_objectness=query_mode == "dynamic")
-        self.query_selector = DynamicQuerySelector(
-            max_queries=max_queries,
-            min_queries=min_queries,
-            score_threshold=query_threshold,
-            per_token_seed=per_token_seed,
-        )
-        decoder_type = LearnedPointDecoder if query_mode == "learned" else DeformableDecoder
-        self.decoder = decoder_type(
-            **({"num_queries": num_queries} if query_mode == "learned" else {}),
+        self.proposal_head = EncoderBoxHead(d_model)
+        self.decoder = LearnedPointDecoder(
+            num_queries=num_queries,
             d_model=d_model,
             num_heads=num_heads,
             num_levels=num_feature_levels,
@@ -129,7 +111,7 @@ class MDETRGv2(nn.Module):
             text_tokens=text.token_features,
             valid_token_mask=text.valid_token_mask,
         )
-        objectness_logits, proposal_boxes = self.proposal_head(
+        proposal_boxes = self.proposal_head(
             encoded.memory,
             multiscale.base_coordinates,
         )
@@ -141,7 +123,6 @@ class MDETRGv2(nn.Module):
             "memory": encoded.memory,
             "grounding_logits": encoded.grounding_logits,
             "intermediate_grounding_logits": encoded.intermediate_grounding_logits,
-            "objectness_logits": objectness_logits,
             "proposal_boxes": proposal_boxes,
             "dense_query_mask": dense_query_mask,
         }
@@ -153,8 +134,6 @@ class MDETRGv2(nn.Module):
             "encoder_outputs": {
                 "pred_boxes": state["proposal_boxes"],
                 "pred_token_logits": state["grounding_logits"],
-                **({"pred_objectness": state["objectness_logits"]}
-                   if state["objectness_logits"] is not None else {}),
                 "query_mask": state["dense_query_mask"],
             },
             "encoder_grounding_aux": [
@@ -191,21 +170,9 @@ class MDETRGv2(nn.Module):
         multiscale = state["multiscale"]
         memory = state["memory"]
 
-        if self.query_mode == "learned":
-            queries = self.decoder.learned_queries(memory)
-        else:
-            queries = self.query_selector(
-                memory=memory,
-                proposal_boxes=state["proposal_boxes"],
-                token_logits=state["grounding_logits"],
-                objectness_logits=state["objectness_logits"],
-                memory_padding_mask=multiscale.padding_mask,
-                valid_token_mask=text.valid_token_mask,
-            )
+        queries = self.decoder.learned_queries(memory)
         decoded = self.decoder(
-            queries.content,
-            queries.query_pos if self.query_mode == "learned" else queries.reference_boxes,
-            queries.query_mask,
+            queries.content, queries.query_pos, queries.query_mask,
             memory=memory,
             memory_padding_mask=multiscale.padding_mask,
             spatial_shapes=multiscale.spatial_shapes,
@@ -236,17 +203,5 @@ class MDETRGv2(nn.Module):
                 "aux_outputs": aux_outputs,
             }
         )
-        if self.query_mode == "dynamic":
-            for auxiliary in aux_outputs:
-                auxiliary["pred_seed_scores"] = queries.seed_scores
-            outputs.update({
-                "pred_seed_scores": queries.seed_scores,
-                "pred_grounding_confidence": queries.grounding_confidence,
-                "pred_objectness": queries.objectness_logits,
-                "selected_encoder_indices": queries.indices,
-                "selected_encoder_token_logits": queries.encoder_token_logits,
-            })
-        else:
-            # Diagnostic provenance, not selected encoder seeds or fake scores.
-            outputs["initial_reference_points"] = decoded.initial_reference_points
+        outputs["initial_reference_points"] = decoded.initial_reference_points
         return outputs

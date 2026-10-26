@@ -502,7 +502,6 @@ def test_encoder_auxiliary_token_losses_and_gradients_are_per_layer(encoder_laye
         "encoder_outputs": {
             "pred_boxes": torch.tensor([[[0.5, 0.5, 0.2, 0.2]]], requires_grad=True),
             "pred_token_logits": final_logits,
-            "pred_objectness": torch.tensor([[-0.3]], requires_grad=True),
             "query_mask": query_mask,
         },
         "encoder_grounding_aux": [
@@ -517,7 +516,7 @@ def test_encoder_auxiliary_token_losses_and_gradients_are_per_layer(encoder_laye
     phase_scale = 0.5
     for weight in (0.0, 0.4, 1.0):
         criterion = build_criterion({"loss": {"weights": {
-            "encoder_intermediate_token": weight, "encoder_objectness": 2.0,
+            "encoder_intermediate_token": weight,
         }}})
         losses = criterion(outputs, targets, loss_scales=LossScales(
             encoder=phase_scale, decoder=0.0, auxiliary=0.25,
@@ -527,7 +526,6 @@ def test_encoder_auxiliary_token_losses_and_gradients_are_per_layer(encoder_laye
         auxiliary_ce = sum(-logits.log_softmax(-1)[0, 0, 1] for logits in intermediate_logits)
         expected = phase_scale * (
             2.0 * final_ce + weight * auxiliary_ce
-            + 2.0 * losses["encoder_objectness"]
             + 2.5 * losses["encoder_l1"] + losses["encoder_gsiou"]
         )
         torch.testing.assert_close(losses["loss_total"], expected)

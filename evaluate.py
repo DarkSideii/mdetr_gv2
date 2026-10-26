@@ -11,12 +11,12 @@ from src.config import get, load_config
 from src.data.ontologies import get_ontology
 from src.data.holdout import check_checkpoint_split
 from src.engine import evaluate
-from src.utils.query_checkpoint import load_query_model_state
 
 
 def _append_architecture_overrides(args: argparse.Namespace) -> list[str]:
     overrides = list(args.set)
     mapping = {
+        "num_queries": "model.num_queries",
         "encoder_layers": "model.encoder.layers",
         "decoder_layers": "model.decoder.layers",
         "encoder_points": "model.encoder.num_points",
@@ -40,6 +40,7 @@ def main() -> int:
     )
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
 
+    parser.add_argument("--num-queries", type=int, default=None)
     parser.add_argument("--encoder-layers", type=int, default=None)
     parser.add_argument("--decoder-layers", type=int, default=None)
     parser.add_argument("--encoder-points", type=int, default=None)
@@ -60,7 +61,7 @@ def main() -> int:
         config, split=args.split, training_split=training_split,
     )
     model = build_model(config).to(device)
-    load_query_model_state(model, checkpoint)
+    model.load_state_dict(checkpoint["model"], strict=True)
     ontology = get_ontology(get(config, "data.dataset_type"))
     metrics = evaluate(
         model=model,
@@ -70,9 +71,6 @@ def main() -> int:
         ontology_classes=ontology.classes,
         precision=str(get(config, "training.precision", "bf16")),
     )
-    if getattr(model, "query_mode", "dynamic") == "learned":
-        metrics.pop("detection_recall@300", None)
-        metrics.pop("detection_recall@500", None)
     print(json.dumps(metrics, indent=2, sort_keys=True))
     return 0
 

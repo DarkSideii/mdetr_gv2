@@ -1,216 +1,75 @@
-"""Test assembled model interfaces and gradient flow with small test doubles. Preserve the image-
-and-caption-only detector contract.
-"""
-from __future__ import annotations
-
+"""Public learned-model interfaces and optional real CUDA decoder integration."""
 import inspect
-from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
-import yaml
-from torch import nn
 
-from src.config import ConfigError, load_config
-from src.data.collate import NestedTensor
-from src.losses.criterion import SetCriterion
-from src.losses.matcher import HungarianMatcher
-from src.models.fusion.visual_pan import VisualPAN
-from src.models.mdetr_gv2 import MDETRGv2
-from src.models.text.frozen_clip_text import TextBatch
-from src.postprocess import postprocess_open_vocabulary
+from conftest import batch, criterion, make_model, source_module
 
 
-class FakeBackbone(nn.Module):
-    def __init__(self, *args, **kwargs):
-        super().__init__()
-        self.out_channels = [16, 32, 64]
-        self.p3 = nn.Conv2d(3, 16, 3, stride=8, padding=1)
-        self.p4 = nn.Conv2d(16, 32, 3, stride=2, padding=1)
-        self.p5 = nn.Conv2d(32, 64, 3, stride=2, padding=1)
-
-    def forward(self, images):
-        p3 = self.p3(images)
-        p4 = self.p4(p3)
-        p5 = self.p5(p4)
-        return [p3, p4, p5]
-
-
-class FakeText(nn.Module):
-    def __init__(self, _model_name, d_model, **kwargs):
-        super().__init__()
-        self.embedding = nn.Embedding(16, d_model)
-
-    def forward(self, captions, device):
-        batch = len(captions)
-        input_ids = torch.arange(6, device=device).unsqueeze(0).repeat(batch, 1)
-        token_features = self.embedding(input_ids)
-        attention_mask = torch.ones(batch, 6, dtype=torch.bool, device=device)
-        valid = torch.tensor(
-            [[False, True, True, True, True, False]],
-            dtype=torch.bool,
-            device=device,
-        ).repeat(batch, 1)
-        offsets = torch.tensor(
-            [[[0, 0], [0, 4], [5, 9], [10, 14], [15, 19], [0, 0]]],
-            dtype=torch.int64,
-            device=device,
-        ).repeat(batch, 1, 1)
-        return TextBatch(token_features, attention_mask, valid, offsets, input_ids)
+def test_image_caption_only_forward(modules):
+    parameters = inspect.signature(modules.model.MDETRGv2.forward).parameters
+    assert list(parameters) == ['self', 'samples', 'captions', 'encoder_only']
+    assert parameters['encoder_only'].default is False
+    assert 'targets' not in inspect.signature(modules.post.postprocess_open_vocabulary).parameters
+    assert 'classes' not in inspect.signature(modules.post.postprocess_open_vocabulary).parameters
+    model = make_model(modules, num_queries=11)
+    samples, captions, targets = batch()
+    out = model(samples, captions)
+    losses = criterion(modules)(out, targets)
+    assert torch.isfinite(losses['loss_total'])
+    assert 'pred_objectness' not in out and 'pred_objectness' not in out['encoder_outputs']
+    losses['loss_total'].backward()
+    assert model.proposal_head.box.layers[-1].weight.grad is not None
 
 
-class FakeDeformableAttention(nn.Module):
-    def __init__(self, *, d_model, **kwargs):
-        super().__init__()
-        self.projection = nn.Linear(d_model, d_model)
-
-    def forward(self, *, query, value, **kwargs):
-        return self.projection(query + value.mean(dim=1, keepdim=True))
-
-
-def test_full_open_vocabulary_forward_loss_and_backward(monkeypatch):
-    import src.models.mdetr_gv2 as model_module
-    import src.models.transformer.decoder as decoder_module
-    import src.models.transformer.encoder as encoder_module
-
-    monkeypatch.setattr(model_module, "CSPDarknetBackbone", FakeBackbone)
-    monkeypatch.setattr(model_module, "FrozenCLIPTextEncoder", FakeText)
-    monkeypatch.setattr(
-        encoder_module,
-        "RoPEKeyAwareMultiScaleDeformableAttention",
-        FakeDeformableAttention,
-    )
-    monkeypatch.setattr(
-        decoder_module,
-        "RoPEKeyAwareMultiScaleDeformableAttention",
-        FakeDeformableAttention,
-    )
-
-    model = model_module.MDETRGv2(
-        backbone_name="fake",
-        backbone_pretrained=False,
-        clip_model_name="fake",
-        clip_local_files_only=True,
-        clip_frozen=True,
-        d_model=32,
-        num_heads=4,
-        num_feature_levels=3,
-        neck_blocks=1,
-        encoder_layers=3,
-        decoder_layers=2,
-        encoder_points=2,
-        decoder_cross_points=2,
-        dim_feedforward=64,
-        dropout=0.0,
-        position_mode="reference_rope",
-        rope_base=100.0,
-        rope_scale=8.0,
-        max_queries=10,
-        min_queries=3,
-        query_threshold=0.0,
-        per_token_seed=1,
-    )
-
-    samples = NestedTensor(
-        tensors=torch.randn(2, 3, 64, 64),
-        mask=torch.zeros(2, 64, 64, dtype=torch.bool),
-    )
-    outputs = model(samples, ["ship near water", "vehicle near road"])
-
-    assert outputs["pred_boxes"].shape == (2, 10, 4)
-    assert outputs["pred_token_logits"].shape == (2, 10, 7)
-    assert outputs["encoder_outputs"]["pred_token_logits"].shape[:2] == (2, 84)
-    assert len(outputs["encoder_grounding_aux"]) == 2
-    assert len(outputs["aux_outputs"]) == 1
-    assert outputs["query_mask"].sum(dim=1).min() >= 3
-
-    targets = [
-        {"boxes": torch.tensor([[0.5, 0.5, 0.25, 0.25]]), "phrase_spans": torch.tensor([[0, 4]])},
-        {"boxes": torch.tensor([[0.4, 0.4, 0.2, 0.2]]), "phrase_spans": torch.tensor([[0, 4]])},
-    ]
-    criterion = SetCriterion(
-        HungarianMatcher(image_size=64),
-        image_size=64,
-        token_negative_ratio=1.0,
-    )
-    losses = criterion(outputs, targets)
-    assert torch.isfinite(losses["loss_total"])
-    losses["loss_total"].backward()
-
-    assert model.proposal_head.objectness.weight.grad is not None
-    assert model.encoder.layers[0].grounding_fusion.visual_query.weight.grad is not None
-    assert model.decoder.layers[0].self_attention.in_proj_weight.grad is not None
+@pytest.mark.parametrize('mode', ['reference_rope', 'sine_2d'])
+def test_position_modes_retain_2d_references(modules, mode):
+    model = make_model(modules, num_queries=10, position_mode=mode)
+    samples, captions, targets = batch()
+    outputs = model(samples, captions)
+    assert outputs['initial_reference_points'].shape == (2, 10, 2)
+    criterion(modules)(outputs, targets)['loss_total'].backward()
+    assert model.decoder.ref_point_head.weight.grad.abs().sum() > 0
 
 
-def test_open_vocabulary_and_config_contracts(tmp_path: Path):
-    parameters = inspect.signature(MDETRGv2.forward).parameters
-    assert list(parameters)[:3] == ["self", "samples", "captions"]
-    assert parameters["encoder_only"].default is False
-    assert list(inspect.signature(VisualPAN.forward).parameters) == ["self", "features"]
-    assert "targets" not in inspect.signature(postprocess_open_vocabulary).parameters
-    assert "classes" not in inspect.signature(postprocess_open_vocabulary).parameters
-
-    config = {
-        "data": {"dataset_type": "dota", "image_size": 704},
-        "model": {
-            "d_model": 256,
-            "num_heads": 8,
-            "num_feature_levels": 3,
-            "use_p2": False,
-            "deformable_backend": "mmcv",
-            "neck": {"num_blocks": 2},
-            "position": {"mode": "sine_2d"},
-            "encoder": {"layers": 3, "num_points": 4},
-            "decoder": {"layers": 6, "cross_num_points": 4},
-            "text": {"frozen": False},
-        },
-        "optimizer": {"lr_text_encoder": 1e-6},
-    }
-    path = tmp_path / "config.yaml"
-    path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    loaded = load_config(
-        path,
-        [
-            "model.encoder.layers=4",
-            "model.decoder.layers=5",
-            "model.encoder.num_points=6",
-            "model.decoder.cross_num_points=8",
-            "model.position.mode=reference_rope",
-        ],
-    )
-    assert loaded["model"]["encoder"]["layers"] == 4
-    assert loaded["model"]["decoder"]["layers"] == 5
-    assert loaded["model"]["position"]["mode"] == "reference_rope"
-
-    config["model"]["class_phrases"] = ["ship"]
-    path.write_text(yaml.safe_dump(config), encoding="utf-8")
-    with pytest.raises(ConfigError, match="full caption token sequence"):
-        load_config(path)
+def test_grounding_masks_padding_and_keeps_no_object(modules):
+    fusion = modules.common['PredictedPhraseFusion'](16, dropout=0.)
+    visual = torch.randn(2, 3, 16, requires_grad=True)
+    text = torch.randn(2, 5, 16, requires_grad=True)
+    valid = torch.tensor([[False, True, True, True, False]]).expand(2, -1)
+    active = torch.tensor([[True, True, False]]).expand(2, -1)
+    result = fusion(visual, text, valid, query_mask=active)
+    assert result.logits.shape == (2, 3, 6)
+    assert torch.count_nonzero(result.token_weights[..., [0, 4]]) == 0
+    assert torch.count_nonzero(result.features[:, 2]) == 0
+    assert ((result.foreground_probability >= 0) & (result.foreground_probability <= 1)).all()
+    result.logits[..., -1].sum().backward()
+    assert fusion.no_object.weight.grad.abs().sum() > 0
 
 
-def test_training_cli_forwards_only_supported_checkpoint_arguments(monkeypatch):
-    import sys
-    from types import SimpleNamespace
-    import train as entry
-    import src.data.synthetic as synthetic
-    from src.engine.trainer import train as run_training
-
-    cfg = {"training": {"output_dir": "unused"}}
-    loader = SimpleNamespace(dataset=SimpleNamespace())
-    monkeypatch.setattr(entry, "load_config", lambda *args: cfg)
-    monkeypatch.setattr(entry, "build_dataloaders", lambda config: (loader, loader))
-    monkeypatch.setattr(synthetic, "attach_synthetic_data", lambda c, t, v, **k: (t, v))
-    monkeypatch.setattr(entry, "build_model", lambda config: nn.Linear(2, 2))
-    monkeypatch.setattr(entry, "build_criterion", lambda config: nn.Identity())
-    forwarded = {}
-
-    def capture(**kwargs):
-        inspect.signature(run_training).bind(**kwargs)
-        forwarded.update(kwargs)
-
-    monkeypatch.setattr(entry, "train", capture)
-    monkeypatch.setattr(sys, "argv", ["train.py", "--config", "example.yaml",
-                                     "--phase", "joint", "--init-checkpoint", "phase2.pt"])
-    assert entry.main() == 0
-    assert forwarded["init_checkpoint"] == "phase2.pt"
-    assert "init_weights_only" not in forwarded
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA unavailable')
+def test_real_cuda_rope_point_decoder_backward():
+    pytest.importorskip('mmcv.ops')
+    from src.models.transformer.point_decoder import LearnedPointDecoder
+    model = LearnedPointDecoder(
+        d_model=32, num_heads=4, num_levels=3, cross_points=2, num_layers=2,
+        dim_feedforward=64, dropout=0., position_mode='reference_rope',
+        rope_base=100., rope_scale=8., num_queries=17).cuda()
+    memory = torch.randn(2, 21, 32, device='cuda', requires_grad=True)
+    q = model.learned_queries(memory)
+    result = model(
+        q.content, q.query_pos, q.query_mask, memory=memory,
+        memory_padding_mask=torch.zeros(2, 21, dtype=torch.bool, device='cuda'),
+        spatial_shapes=torch.tensor([[4, 4], [2, 2], [1, 1]], device='cuda'),
+        level_start_index=torch.tensor([0, 16, 20], device='cuda'),
+        valid_ratios=torch.ones(2, 3, 2, device='cuda'),
+        text_tokens=torch.randn(2, 5, 32, device='cuda'),
+        valid_token_mask=torch.ones(2, 5, dtype=torch.bool, device='cuda'))
+    loss = sum(x.square().mean() for x in result.boxes + result.grounding_logits)
+    loss.backward()
+    assert result.initial_reference_points.shape == (2, 17, 2)
+    assert torch.isfinite(loss)
+    assert model.learned_queries.query_pos.weight.grad.abs().sum() > 0
+    assert model.ref_point_head.weight.grad.abs().sum() > 0

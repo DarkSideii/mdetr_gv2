@@ -28,8 +28,8 @@ from tqdm import tqdm
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
-CACHE_VERSION = 1
-KS = (100, 300, 500)
+CACHE_VERSION = 2
+KS = (100,)
 
 
 def get(mapping: dict, path: str, default=None):
@@ -104,28 +104,22 @@ def safe_mean(values) -> float | None:
     return float(values.mean()) if values.size else None
 
 
-def score_values(stage: dict, mode: str = 'product') -> np.ndarray:
-    phrase = array(stage['phrase'], float)
+def score_values(stage: dict, mode: str = 'phrase') -> np.ndarray:
     if mode == 'phrase':
-        return phrase
+        return array(stage['phrase'], float)
     if mode == 'foreground':
         return 1. - array(stage['no_object'], float)
-    if mode in {'product', 'objectness'}:
-        if stage.get('objectness') is None:
-            raise ValueError('Learned queries have no encoder-seed objectness; use phrase scoring.')
-        obj = array(stage['objectness'], float)
-        return phrase * obj if mode == 'product' else obj
     raise ValueError(f'Unknown score mode: {mode}')
 
 
-def order_for(stage: dict, k: int | None = None, mode: str = 'product') -> np.ndarray:
+def order_for(stage: dict, k: int | None = None, mode: str = 'phrase') -> np.ndarray:
     order = np.argsort(-score_values(stage, mode), kind='stable')
     order = order[array(stage['labels'], int)[order] >= 0]
     return order if k is None else order[:k]
 
 
 def greedy_matches(stage: dict, gt: dict, k: int | None = None,
-                   threshold: float = .5, mode: str = 'product') -> tuple[np.ndarray, np.ndarray]:
+                   threshold: float = .5, mode: str = 'phrase') -> tuple[np.ndarray, np.ndarray]:
     order = order_for(stage, k, mode)
     labels, targets = array(stage['labels'], int), array(gt['labels'], int)
     overlaps = ious(stage['boxes'], gt['boxes'])
@@ -152,7 +146,7 @@ def maximum_matches(stage: dict, gt: dict, *, class_aware: bool, threshold: floa
     return int(allowed[r, c].sum())
 
 
-def nms_indices(stage: dict, threshold: float, mode: str = 'product') -> np.ndarray:
+def nms_indices(stage: dict, threshold: float, mode: str = 'phrase') -> np.ndarray:
     order = order_for(stage, mode=mode)
     boxes, labels = array(stage['boxes']), array(stage['labels'])
     kept = []
@@ -164,7 +158,7 @@ def nms_indices(stage: dict, threshold: float, mode: str = 'product') -> np.ndar
     return np.asarray(kept, dtype=int)
 
 
-def export_predictions(records: list[dict], mode: str = 'product', nms: float | None = None,
+def export_predictions(records: list[dict], mode: str = 'phrase', nms: float | None = None,
                        stage_name: str = 'decoder') -> list[dict]:
     results = []
     for record in records:
@@ -254,7 +248,6 @@ def oracle_outputs(targets: list[dict], captions: list[str], offsets: torch.Tens
             boxes[b, q] = target['boxes'][q].to(device)
             active[b, q] = True
     return dict(pred_boxes=boxes, pred_token_logits=logits,
-                pred_objectness=torch.full((len(targets), n), 20., device=device),
                 query_mask=active, text_offsets=offsets, valid_token_mask=valid)
 
 
@@ -376,15 +369,12 @@ def load_inputs(args, out: Path):
     provenance = dict(checkpoint=str(checkpoint_path), checkpoint_sha256=sha256(checkpoint_path),
                       checkpoint_phase=cp.get('phase'), checkpoint_epoch=cp.get('phase_epoch', -1) + 1,
                       recorded_metrics=cp.get('validation_metrics', {}),
-                      query_mode=get(config, 'model.query_mode', 'dynamic'),
+                      num_queries=get(config, 'model.num_queries', 100),
                       real_split=deepcopy(val_loader.dataset.split_metadata),
                       data_root=str(train_loader.dataset.root), torch_version=str(torch.__version__),
                       code_sha256={name: sha256(REPO / name) for name in (
                           'src/engine/evaluator.py', 'src/engine/trainer.py', 'src/data/synthetic.py',
-                          'src/data/captions.py', 'src/models/queries/dynamic_queries.py',
-                          'src/models/queries/learned_queries.py', 'src/models/mdetr_gv2.py',
-                          'src/models/transformer/point_decoder.py', 'src/models/heads.py',
-                          'src/losses/criterion.py')
+                          'src/data/captions.py', 'src/models/queries/learned_queries.py', 'src/models/mdetr_gv2.py')
                           if (REPO / name).is_file()})
     return cp, config, train_loader, val_loader, provenance
 
@@ -456,18 +446,17 @@ def load_model(cp: dict, config: dict, device):
     construction = deepcopy(config)
     construction.setdefault('model', {}).setdefault('backbone', {})['pretrained'] = False
     model = build_model(construction)
-    from src.utils.query_checkpoint import load_query_model_state
-    load_query_model_state(model, cp)
+    model.load_state_dict(cp['model'], strict=True)
     return model.to(device).eval()
 
 
-def pack_stage(boxes, logits, objectness, offsets, valid, caption, target, classes, size,
+def pack_stage(boxes, logits, offsets, valid, caption, target, classes, size,
                query_indices) -> dict:
     from src.engine.evaluator import build_caption_class_token_masks
     from src.data.phrase_token_targets import char_spans_to_token_mask
     from src.losses.box_ops import normalized_cxcywh_to_absolute_xyxy
-    if not torch.isfinite(boxes).all() or (objectness is not None and not torch.isfinite(objectness).all()):
-        raise ValueError('Non-finite model boxes/objectness.')
+    if not torch.isfinite(boxes).all():
+        raise ValueError('Non-finite model boxes.')
     probabilities = logits.float().softmax(-1)
     if not torch.isfinite(probabilities).all():
         raise ValueError('Non-finite token probabilities.')
@@ -490,7 +479,6 @@ def pack_stage(boxes, logits, objectness, offsets, valid, caption, target, class
     return dict(boxes=raw.clamp(0, size - 1).detach().float().cpu(),
                 raw_boxes=raw.detach().float().cpu(), labels=labels.detach().cpu(),
                 phrase=phrase.detach().float().cpu(), phrase_scores=scores.detach().float().cpu(),
-                objectness=objectness.sigmoid().detach().float().cpu() if objectness is not None else None,
                 no_object=probabilities[:, -1].detach().float().cpu(),
                 invalid_token_mass=probabilities[:, :-1][:, ~valid].sum(-1).detach().float().cpu(),
                 token_confidence=token_confidence.detach().float().cpu(),
@@ -503,7 +491,6 @@ def collect_pass(model, dataset, device, precision: str, batch_size: int):
     from src.engine.evaluator import CocoHBBAccumulator, build_caption_class_token_masks
     from src.utils import move_targets_to_device
     classes, size = dataset.ontology.classes, dataset.image_size
-    query_mode = getattr(model, 'query_mode', 'dynamic')
     acc = CocoHBBAccumulator(image_size=size, ontology_classes=classes)
     gold = CocoHBBAccumulator(image_size=size, ontology_classes=classes)
     records, token_rows = [], []
@@ -519,7 +506,6 @@ def collect_pass(model, dataset, device, precision: str, batch_size: int):
         oracle = oracle_outputs(targets, captions, outputs['text_offsets'],
                                 outputs['valid_token_mask'], classes)
         gold.update(outputs=oracle, targets=targets, captions=captions)
-        enc = outputs['encoder_outputs']
         for b, (target, caption) in enumerate(zip(targets, captions)):
             offsets, valid = outputs['text_offsets'][b], outputs['valid_token_mask'][b]
             image_id = int(target['image_id'])
@@ -527,31 +513,12 @@ def collect_pass(model, dataset, device, precision: str, batch_size: int):
             if target['file_name'] != source.image_path.name:
                 raise ValueError('Target image ID/filename mapping disagrees with the dataset record.')
             active = torch.nonzero(outputs['query_mask'][b], as_tuple=False).flatten()
-            dense_active = torch.nonzero(enc['query_mask'][b], as_tuple=False).flatten()
-            selected = None
-            stages = {}
             common = dict(offsets=offsets, valid=valid, caption=caption, target=target,
                           classes=classes, size=size)
-            if query_mode == 'dynamic':
-                tlogits = enc['pred_token_logits'][b, dense_active]
-                valid_logits = tlogits[:, :-1].masked_fill(~valid[None], torch.finfo(tlogits.dtype).min)
-                p = torch.cat((valid_logits, tlogits[:, -1:]), -1).softmax(-1)
-                ranking = enc['pred_objectness'][b, dense_active].sigmoid() * p[:, :-1].max(-1).values
-                ranked_dense = dense_active[torch.argsort(ranking, descending=True)]
-                selected = outputs['selected_encoder_indices'][b, active]
-                if len(set(selected.tolist())) != len(selected):
-                    raise ValueError('Active decoder queries reuse an identical dense index.')
-                for name, idx in [('dense_top300', ranked_dense[:300]),
-                                  ('dense_top500', ranked_dense[:500]), ('selected_seeds', selected)]:
-                    stages[name] = pack_stage(enc['pred_boxes'][b, idx], enc['pred_token_logits'][b, idx],
-                                             enc['pred_objectness'][b, idx], query_indices=idx, **common)
-            stages['decoder'] = pack_stage(outputs['pred_boxes'][b, active],
-                                           outputs['pred_token_logits'][b, active],
-                                           outputs['pred_objectness'][b, active] if selected is not None else None,
-                                           query_indices=active, **common)
-            if selected is not None and not torch.allclose(
-                    outputs['pred_objectness'][b, active], enc['pred_objectness'][b, selected]):
-                raise ValueError('Final objectness is no longer the selected encoder score; review diagnostic adapter.')
+            stages = {'decoder': pack_stage(
+                outputs['pred_boxes'][b, active], outputs['pred_token_logits'][b, active],
+                query_indices=active, **common,
+            )}
             gt = dict(boxes=target['boxes_abs'].detach().float().cpu(),
                       labels=target['labels'].detach().cpu(), difficulty=target['difficulty'].detach().cpu())
             if not np.allclose(array(target['boxes'])[:, :2] * size,
@@ -559,7 +526,7 @@ def collect_pass(model, dataset, device, precision: str, batch_size: int):
                 raise ValueError('GT normalized cxcywh and absolute xyxy disagree.')
             records.append(dict(image_id=image_id, file_name=target['file_name'], image_path=str(source.image_path),
                                 image_sha256=sha256(source.image_path), caption=caption, gt=gt, stages=stages,
-                                active_queries=len(active), dense_candidates=len(dense_active),
+                                active_queries=len(active),
                                 max_query_slots=int(outputs['query_mask'].shape[1]),
                                 annotation_sha256=sha256(source.annotation_path)))
             masks = build_caption_class_token_masks(caption, classes, offsets, valid)
@@ -590,7 +557,7 @@ def collect_pass(model, dataset, device, precision: str, batch_size: int):
     oracle_result, _, _ = coco_eval(gold.ground_truth, gold.predictions, cap)
     if oracle_result['AP'] is None or oracle_result['AP'] < .999:
         raise RuntimeError(f'Ground-truth oracle with real CLIP offsets failed: {oracle_result}')
-    return dict(version=CACHE_VERSION, scoring='phrase', query_mode=query_mode, classes=list(classes), image_size=size, records=records,
+    return dict(version=CACHE_VERSION, scoring='phrase', classes=list(classes), image_size=size, records=records,
                 ground_truth=ground_truth, repository_metrics=official, oracle_metrics=oracle_result,
                 token_mapping=token_rows)
 
@@ -623,8 +590,7 @@ def load_cache(path: Path) -> dict:
 
 
 def cache_score_mode(cache: dict) -> str:
-    """Caches without scoring metadata retain their original product ranking."""
-    return cache.get("scoring", "product")
+    return cache['scoring']
 
 
 def recall_tables(cache: dict):
@@ -634,15 +600,13 @@ def recall_tables(cache: dict):
         totals += np.bincount(array(r['gt']['labels'], int), minlength=len(classes))
     stage_rows, per_class = [], []
     for stage_name in records[0]['stages']:
-        budgets = (100, 300, None) if stage_name == 'dense_top300' else (*KS, None)
-        if stage_name == 'decoder' and cache.get('query_mode') == 'learned':
-            budgets = (100, None)
+        budgets = (*KS, None)
         for k in budgets:
             found = np.zeros(len(classes), dtype=int)
             token_covered = cls_covered = 0
             for record in records:
                 stage, gt = record['stages'][stage_name], record['gt']
-                mode = cache_score_mode(cache) if stage_name == 'decoder' else 'product'
+                mode = cache_score_mode(cache)
                 _, used = greedy_matches(stage, gt, k, mode=mode)
                 found += np.bincount(array(gt['labels'], int)[used], minlength=len(classes))
                 order = order_for(stage, k, mode=mode)
@@ -708,7 +672,6 @@ def prediction_audit(cache: dict):
                               rank=rank, class_rank=ranks_by_class[c], inside_COCO100=ranks_by_class[c] <= 100,
                               **{'class': classes[c]}, score=float(stage_scores[p]),
                               phrase=float(stage['phrase'][p]),
-                              objectness=float(stage['objectness'][p]) if stage.get('objectness') is not None else None,
                               no_object=float(stage['no_object'][p]),
                               invalid_token_mass=float(stage['invalid_token_mass'][p]),
                               top_token_class=classes[token_class] if token_class >= 0 else 'non_class_token',
@@ -720,7 +683,6 @@ def prediction_audit(cache: dict):
                               status=status))
         query_rows.append(dict(image=r['file_name'], objects=len(gt_labels),
                                 active_queries=r['active_queries'], maximum_slots=r['max_query_slots'],
-                                dense_candidates=r['dense_candidates'],
                                 phrase_argmax_vs_top_token_disagreements=disagreement))
     groups = defaultdict(list)
     for row in rows:
@@ -729,12 +691,12 @@ def prediction_audit(cache: dict):
     summaries = []
     for status, group in sorted(groups.items()):
         summary = dict(status=status, predictions=len(group))
-        for name in ('score', 'phrase', 'objectness', 'no_object', 'best_iou'):
+        for name in ('score', 'phrase', 'no_object', 'best_iou'):
             values = [r[name] for r in group if r[name] is not None]
             if values:
                 p10, median, p90 = map(float, np.percentile(values, [10, 50, 90]))
             else:
-                p10 = median = p90 = None  # Not applicable; never invent seed objectness.
+                p10 = median = p90 = None
             summary.update({name + '_p10': p10, name + '_median': median, name + '_p90': p90})
         summaries.append(summary)
     return rows, query_rows, summaries
@@ -746,16 +708,8 @@ def cmd_analyze(args) -> None:
     gt, records = cache['ground_truth'], cache['records']
     sweep, baseline_classes = [], None
     mode = cache_score_mode(cache)
-    variants = [('current', mode, None, 100), ('phrase_only', 'phrase', None, 100),
-                ('legacy_product', 'product', None, 100),
-                ('objectness_only', 'objectness', None, 100), ('foreground_only', 'foreground', None, 100),
-                ('current_nms_050', mode, .5, 100), ('current_nms_070', mode, .7, 100),
-                ('phrase_nms_050', 'phrase', .5, 100), ('current_maxDets300', mode, None, 300)]
-    has_objectness = all(r['stages']['decoder'].get('objectness') is not None for r in records)
-    skipped_variants = [v[0] for v in variants if not has_objectness and v[1] in {'product', 'objectness'}]
-    if cache.get('query_mode') == 'learned':
-        skipped_variants.extend(v[0] for v in variants if v[3] > 100)
-    variants = [v for v in variants if v[0] not in skipped_variants]
+    variants = [('current', mode, None, 100), ('foreground_only', 'foreground', None, 100),
+                ('current_nms_050', mode, .5, 100), ('current_nms_070', mode, .7, 100)]
     for name, mode, nms, cap in tqdm(variants, desc='Cached score tests', unit='test'):
         metrics, categories, _ = coco_eval(gt, export_predictions(records, mode, nms), cap)
         if name == 'current':
@@ -769,11 +723,8 @@ def cmd_analyze(args) -> None:
     per_class = []
     for row in baseline_classes:
         c = row['class_id']
-        entry = dict(**row, validation_objects=lookup[c, 100]['ground_truth'],
-                     R100_global=lookup[c, 100]['recall'])
-        if cache.get('query_mode') != 'learned':
-            entry.update(R300_global=lookup[c, 300]['recall'], R500_global=lookup[c, 500]['recall'])
-        per_class.append(entry)
+        per_class.append(dict(**row, validation_objects=lookup[c, 100]['ground_truth'],
+                              R100_global=lookup[c, 100]['recall']))
     predictions, queries, confidence = prediction_audit(cache)
     direct, _, ev = coco_eval(gt, perfect_predictions(gt), required_cap(gt))
     if direct['AP'] is None or direct['AP'] < .999:
@@ -789,7 +740,6 @@ def cmd_analyze(args) -> None:
     write_csv(out / 'query_counts.csv', queries)
     write_csv(out / 'token_mapping.csv', cache['token_mapping'])
     write_json(out / 'summary.json', dict(provenance=cache['provenance'], direct_oracle=direct,
-                                        skipped_variants=skipped_variants,
                                         real_caption_pipeline_oracle=cache['oracle_metrics'],
                                         score_sweep=sweep, per_class=per_class, stage_recall=stage_rows,
                                         annotation_ignore_requested=requested_ignore,

@@ -1,7 +1,4 @@
-"""Decode open-vocabulary predictions using decoder token confidence.
-Encoder objectness is retained for dynamic-query diagnostics only; learned queries
-have no encoder seed objectness and return None for this diagnostic field.
-"""
+"""Decode full-caption predictions using token probabilities."""
 from __future__ import annotations
 
 from typing import Any
@@ -32,8 +29,6 @@ def postprocess_open_vocabulary(
     valid_token_mask = outputs["valid_token_mask"]
     offsets = outputs["text_offsets"]
     query_mask = outputs["query_mask"]
-    objectness = (outputs["pred_objectness"].sigmoid()
-                  if "pred_objectness" in outputs else None)
     boxes = normalized_cxcywh_to_absolute_xyxy(outputs["pred_boxes"], image_size)
     boxes = boxes.clamp(0, image_size - 1)
 
@@ -71,8 +66,6 @@ def postprocess_open_vocabulary(
                     "query_index": query_index,
                     "box_xyxy": [float(value) for value in boxes[batch_index, query_index].tolist()],
                     "score": score,
-                    "objectness": (float(objectness[batch_index, query_index].item())
-                                   if objectness is not None else None),
                     "grounding_confidence": float(grounding_confidence[query_index].item()),
                     "no_object_probability": float(probabilities[batch_index, query_index, -1].item()),
                     "top_token_index": token_index,

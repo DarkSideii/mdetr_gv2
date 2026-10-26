@@ -89,9 +89,11 @@ def validate_config(config: dict[str, Any]) -> None:
     if dataset_type not in {"dota", "fair1m"}:
         raise ConfigError("data.dataset_type must be 'dota' or 'fair1m'.")
 
-    query_mode = get(config, "model.query_mode", "dynamic")
-    if query_mode not in ("dynamic", "learned"):
-        raise ConfigError("model.query_mode must be dynamic or learned.")
+
+    for key in ("model.query_mode", "model.dynamic_queries",
+                "loss.weights.encoder_objectness", "training.metrics.seed_topk"):
+        if get(config, key) is not None:
+            raise ConfigError(f"Remove {key}; this branch uses learned queries only.")
     num_queries = get(config, "model.num_queries", 100)
     if isinstance(num_queries, bool) or not isinstance(num_queries, int) or num_queries < 1:
         raise ConfigError("model.num_queries must be a positive integer.")
@@ -186,7 +188,6 @@ def validate_config(config: dict[str, Any]) -> None:
     for key in (
         "loss.weights.encoder_token",
         "loss.weights.encoder_intermediate_token",
-        "loss.weights.encoder_objectness",
         "loss.weights.encoder_l1",
         "loss.weights.encoder_gsiou",
         "loss.weights.decoder_token",
@@ -266,14 +267,6 @@ def validate_config(config: dict[str, Any]) -> None:
         if value is not None and float(value) < 0:
             raise ConfigError(f"{key} must be non-negative.")
 
-    seed_topk = get(config, "training.metrics.seed_topk", [100, 200, 300, 500])
-    if (
-        not isinstance(seed_topk, list)
-        or not seed_topk
-        or any(isinstance(value, bool) or not isinstance(value, int) or value < 1 for value in seed_topk)
-        or len(set(seed_topk)) != len(seed_topk)
-    ):
-        raise ConfigError("training.metrics.seed_topk must be a non-empty list of positive integers.")
     iou_threshold = float(get(config, "training.metrics.iou_threshold", 0.5))
     if not 0 < iou_threshold <= 1:
         raise ConfigError("training.metrics.iou_threshold must be in (0, 1].")

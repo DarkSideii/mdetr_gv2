@@ -1,8 +1,4 @@
-"""The original MDETR-G query convention: learned positions, zero target content.
-
-Spatial points are derived by the decoder's ref_point_head. There is no learned
-content table, 4D anchor table, class vocabulary, or encoder proposal selection.
-"""
+"""Learned positional queries with zero initial decoder content."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -19,8 +15,6 @@ class LearnedQueryBatch:
 
 
 class LearnedQueryInitializer(nn.Module):
-    """Configurable learned query-position embeddings, shared across images."""
-
     def __init__(self, d_model: int, num_queries: int = 100) -> None:
         super().__init__()
         if d_model < 1:
@@ -28,7 +22,7 @@ class LearnedQueryInitializer(nn.Module):
         if isinstance(num_queries, bool) or not isinstance(num_queries, int) or num_queries < 1:
             raise ValueError("num_queries must be a positive integer.")
         self.num_queries = num_queries
-        self.query_pos = nn.Embedding(self.num_queries, d_model)
+        self.query_pos = nn.Embedding(num_queries, d_model)
 
     def forward(self, memory: torch.Tensor) -> LearnedQueryBatch:
         if memory.ndim != 3 or memory.shape[-1] != self.query_pos.embedding_dim:
