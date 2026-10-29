@@ -86,7 +86,7 @@ scheduler:
   type: step
   warmup_fraction: 0.0
   min_lr_ratio: 0.01
-  step_drop_last_epochs: 20  # Phase 1; override to 3 for Phase 2 and 10 for Phase 3.
+  # Default drop tail: max(1, phase epochs // 10). Override only for a custom run.
   step_gamma: 0.1
 training:
   device: cuda
@@ -104,11 +104,6 @@ training:
     encoder_pretrain:
       epochs: 200
       encoder_lr_scale: 1.0
-    decoder_handoff:
-      epochs: 30
-      decoder_lr_scale: 1.0
-      auxiliary_start: 0.25
-      auxiliary_end: 1.0
     joint:
       epochs: 100
       encoder_lr_scale: 0.25
@@ -116,7 +111,7 @@ training:
       encoder_loss_scale: 0.5
       auxiliary_scale: 1.0
       coco_eval: true
-    localization:
+    localization:  # Optional Phase 3; run only when explicitly selected.
       epochs: 10
       encoder_lr_scale: 0.1
       decoder_lr_scale: 1.0

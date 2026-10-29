@@ -1,64 +1,102 @@
-# Learned-query training
+# Two-phase learned-query training
 
-## Model
+## Model and supervision
 
-`model.num_queries` controls the learned positional-query count; the default is
-100. Target content starts at zero. Each decoder layer uses query self-attention,
-2D-reference deformable RoPE image attention, predicted-phrase fusion and an FFN.
-A shared head predicts full `cxcywh` boxes; separate heads refine XY attention
-references. Token-span, no-object, L1/GSIoU and auxiliary supervision are retained.
+The architecture is unchanged: learned positional queries, zero starting
+content, 2D-reference deformable RoPE attention, predicted-phrase fusion and
+independent full `cxcywh` boxes. Matching remains token spans + L1 + GSIoU.
+No binary objectness or dynamic proposal selection is introduced.
 
-The encoder keeps its caption grounding and coarse-box objectives. Its boxes
-support spatial matching, not decoder query selection. There is no binary
-objectness objective. No-object remains part of the caption distribution.
+| Phase | Trainable components | Epochs | Best checkpoint |
+|---|---|---:|---|
+| 1: `encoder_pretrain` | Encoder-side modules; decoder off | 200 | Lowest validation encoder loss |
+| 2: `joint` | Encoder and decoder, respecting CLIP's freeze | 100 | Highest validation COCO AP |
+| 3: `localization` (optional) | Both sides at reduced learning rates | 10 | Highest validation AP75 |
 
-## Phases and reporting
+The former Phase 3 is folded into Phase 2. The decoder-only handoff and its
+auxiliary ramp are removed. The former Phase 4 is retained as optional Phase 3,
+not part of the default two-phase plan. Its existing localization objectives
+remain configurable; this change does not implement GRPO.
 
-| Phase | Trainable components | Selection |
-|---|---|---|
-| Encoder pretraining | Encoder-side modules; decoder off | Lowest validation total loss |
-| Decoder handoff | Queries and decoder; encoder frozen | Highest validation AP |
-| Joint | Both sides, respecting CLIP's configured freeze | Highest validation AP |
+Phase 1 keeps all existing encoder objectives and loss coefficients. Phase 2
+uses the previous joint-stage defaults: encoder LR scale 0.25, decoder LR scale
+1.0, and encoder objective scale 0.5. Decoder gradients also update the encoder.
+The frozen CLIP tower stays frozen; its trainable projection follows encoder LR.
 
-Phase 1 reports span mass, coarse-box IoU and encoder token/L1/GSIoU loss
-components. Checkpoint metadata stores `negative_val_loss` for maximization.
-Phase 2 reports decoder IoU, span mass, grounded coverage and AP, alongside total
-train/validation loss. Phase 3 reports the component losses, grounding metrics,
-AP/AP50/AP75/size AP and final Recall@100. Proposal recall and seed-relative gains
-do not apply. Per-class AP comes from separate diagnostic analysis.
+For each decoder output:
 
-The Phase 2 auxiliary multiplier retains its configured schedule; changing
-weights means total losses across epochs need not have a constant scale.
+```text
+L_layer = 1 * L_token + 5 * L_L1 + 2 * L_GSIoU
+L_joint = 0.5 * L_encoder + L_final + sum(L_auxiliary_layer)
+```
 
-## Scheduler recipe
+All five auxiliaries in a six-layer decoder have weight 1.0 from the first
+update to the last. There is no epoch ramp or averaging over decoder layers.
+Each layer retains its own Hungarian assignment. No-object weight remains 0.1.
+These are DETR/MDETR-style detection coefficients, with GSIoU retained in place
+of GIoU. The current span-mass token objective and weighted-query normalization
+are unchanged; this is not an exact MDETR soft-token/contrastive loss replica.
 
-Use step scheduling, no warmup and `step_gamma=0.1`:
+Optional localization keeps its previous fixed scales: encoder loss 0.25,
+decoder token 0.5, L1/GSIoU 1.0, and auxiliary 0.5. Those constants do not ramp.
+Its encoder/decoder LR scales remain 0.1/1.0. Run this stage only after evaluation.
 
-| Phase | Total epochs | Normal LR | Reduced LR | `step_drop_last_epochs` |
-|---|---:|---|---|---:|
-| Encoder | 200 | 1–180 | 181–200 | 20 |
-| Decoder | 30 | 1–27 | 28–30 | 3 |
-| Joint | 100 | 1–90 | 91–100 | 10 |
+## Scheduler
 
-The scheduler implementation is unchanged. Set the final-epoch count per launch;
-it is not the epoch number at which to drop. Templates set Phase 1's count.
+Defaults are step scheduling, no warmup, and `step_gamma=0.1`.
 
-## Data and checkpoints
+| Phase | Normal LR epochs | Reduced LR epochs | Default tail |
+|---|---|---|---:|
+| Encoder | 1–180 | 181–200 | 20 |
+| Joint | 1–90 | 91–100 | 10 |
+| Optional localization | 1–9 | 10 | 1 |
 
-Phase 1/2 use real training images; Phase 3 may add approved Copy-Paste and
-oversampling from the same training groups. Reuse the split and keep validation
-real-only. Original `val/` is final test, never used for checkpoint selection.
+With `scheduler.step_drop_last_epochs` omitted, the tail is
+`max(1, phase.epochs // 10)`. A supplied YAML/CLI value overrides it for the
+selected run and must be smaller than its epoch count. Remove an old global
+20-epoch tail before launching joint training, or explicitly override it to 10.
+Cosine remains available via `scheduler.type=cosine`. Resume restores the saved
+scheduler curve and does not restart LR. Optional localization has its own
+fresh scheduler; it is not an automatic continuation of the joint LR curve.
 
-Checkpoints load strictly. Use `--init-checkpoint` for a fresh phase and
-`--resume` for a saved phase's model/optimizer/scheduler. Query count and model
-shapes must match. Cross-architecture conversion is not implemented here.
+## Checkpoints, data and diagnostics
 
-Outputs live under `<output-dir>/<phase>/`. Existing runs are not overwritten.
-The baseline implementation and its checkpoints are independent of this branch.
+Automatic initialization is now:
 
-## Configuration migration
+```text
+encoder_pretrain/checkpoint_best.pt -> joint/checkpoint_best.pt
+                                  -> optional localization/checkpoint_best.pt
+```
 
-Use the updated templates. Remove `model.query_mode`, `model.dynamic_queries`,
-`loss.weights.encoder_objectness`, and `training.metrics.seed_topk` from older
-local YAMLs. Keep `model.num_queries`, the agreed precision/epoch/scheduler
-settings, dataset paths and other hyperparameters. No matching-mode flag exists.
+The optional stage loads the joint best, not the encoder best. Use
+`--init-checkpoint` for an explicit weight initialization and `--resume` only
+within the same phase. No model shapes or state-dict keys changed, so completed
+learned Phase 1 checkpoints load strictly. Old handoff checkpoints/results are
+left untouched; joint training no longer selects them automatically.
+
+Outputs remain `<output-dir>/<phase>/`. Reuse the existing split; it is checked
+against the checkpoint fingerprint. Do not overwrite an existing joint run.
+The baseline on `main` and its checkpoints are independent of this branch.
+
+Phase 2 reports encoder/decoder grounding and localization, total and individual
+validation losses (including auxiliaries), COCO AP/AP50/AP75/size AP, and final
+Recall@100. Phase 1 still selects `negative_val_loss`. Per-class AP remains in
+separate diagnostic analysis. The optional stage selects AP75 as before.
+
+Real-only training is the default. Synthetic loading/generation and placement
+are unchanged and opt-in. Audit real-versus-composite appearance and blending
+before choosing the Phase 2 synthetic mix. Validation stays real-only; the
+original `val/` remains final test, not a tuning set.
+
+## Local YAML migration
+
+Keep dataset paths, model settings, loss coefficients and optimizer settings.
+In `configs/gv2_dota_learned.yaml`:
+
+- Delete `training.phases.decoder_handoff` and all `auxiliary_start`/`auxiliary_end` keys.
+- Keep `joint` at 100 epochs, LR scales 0.25/1.0, encoder loss 0.5, auxiliary 1.0.
+- Keep the optional `localization` block; it is now Phase 3.
+- Remove `scheduler.step_drop_last_epochs` for automatic tails, or override per run.
+
+Old phase/ramp settings are rejected rather than silently ignored. Local
+`gv2_*.yaml` files are Git-ignored; pulling this branch cannot edit them.

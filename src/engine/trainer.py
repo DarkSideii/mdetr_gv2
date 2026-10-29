@@ -1,6 +1,4 @@
-"""Train independently configured encoder, decoder, joint, and localization phases. Record phase-
-specific metrics and split-compatible checkpoints.
-"""
+"""Encoder pretraining, joint detection training, and optional localization fine-tuning."""
 from __future__ import annotations
 
 import csv
@@ -8,7 +6,7 @@ import math
 import time
 from collections import defaultdict
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -26,12 +24,11 @@ from ..utils import move_targets_to_device
 from .evaluator import CocoHBBAccumulator
 from .optim import WarmupStepPhaseScheduler, build_optimizer, build_scheduler
 
-PHASE_NAMES = ("encoder_pretrain", "decoder_handoff", "joint", "localization")
+PHASE_NAMES = ("encoder_pretrain", "joint", "localization")
 _PHASE_LABELS = {
     "encoder_pretrain": "Phase 1 - Encoder pretraining",
-    "decoder_handoff": "Phase 2 - Decoder handoff",
-    "joint": "Phase 3 - Joint training",
-    "localization": "Phase 4 - Localization fine-tuning",
+    "joint": "Phase 2 - Joint training",
+    "localization": "Phase 3 - Optional localization fine-tuning",
 }
 
 
@@ -45,8 +42,6 @@ class TrainingPhase:
     encoder_lr_scale: float
     decoder_lr_scale: float
     loss_scales: LossScales
-    auxiliary_start: float = 1.0
-    auxiliary_end: float = 1.0
     coco_eval: bool = False
 
     @property
@@ -82,7 +77,7 @@ def build_training_phase(config: dict[str, Any], name: str) -> TrainingPhase:
     if name not in PHASE_NAMES:
         raise ValueError(f"Unknown phase '{name}'. Choose from: {', '.join(PHASE_NAMES)}")
     values = _phase_mapping(config, name)
-    defaults = {"encoder_pretrain": 200, "decoder_handoff": 30, "joint": 38, "localization": 10}
+    defaults = {"encoder_pretrain": 200, "joint": 100, "localization": 10}
     epochs = int(values.get("epochs", defaults[name]))
     if epochs < 1:
         raise ValueError(f"training.phases.{name}.epochs must be positive.")
@@ -90,12 +85,6 @@ def build_training_phase(config: dict[str, Any], name: str) -> TrainingPhase:
         return TrainingPhase(name, epochs, False, True, False,
                              float(values.get("encoder_lr_scale", 1.0)), 0.0,
                              LossScales(encoder=1.0, decoder=0.0, auxiliary=0.0))
-    if name == "decoder_handoff":
-        return TrainingPhase(name, epochs, True, False, True, 0.0,
-                             float(values.get("decoder_lr_scale", 1.0)),
-                             LossScales(encoder=0.0, decoder=1.0),
-                             float(values.get("auxiliary_start", 0.25)),
-                             float(values.get("auxiliary_end", 1.0)))
     if name == "joint":
         return TrainingPhase(name, epochs, True, True, True,
                              float(values.get("encoder_lr_scale", 0.25)),
@@ -114,19 +103,14 @@ def build_training_phase(config: dict[str, Any], name: str) -> TrainingPhase:
                          coco_eval=bool(values.get("coco_eval", True)))
 
 
-def build_training_phases(config: dict[str, Any]) -> list[TrainingPhase]:
-    return [build_training_phase(config, name) for name in PHASE_NAMES]
+def build_training_phases(config: dict[str, Any], *, include_optional: bool = False) -> list[TrainingPhase]:
+    names = PHASE_NAMES if include_optional else PHASE_NAMES[:2]
+    return [build_training_phase(config, name) for name in names]
 
 
 def _previous_phase_name(name: str) -> str | None:
     index = PHASE_NAMES.index(name)
     return PHASE_NAMES[index - 1] if index > 0 else None
-
-
-def _phase_loss_scales(phase: TrainingPhase, epoch: int) -> LossScales:
-    progress = epoch / (phase.epochs - 1) if phase.epochs > 1 else 1.0
-    auxiliary = phase.auxiliary_start + progress * (phase.auxiliary_end - phase.auxiliary_start)
-    return replace(phase.loss_scales, auxiliary=phase.loss_scales.auxiliary * auxiliary)
 
 
 def _autocast_context(device: torch.device, precision: str):
@@ -251,7 +235,7 @@ def validation_summary(model, criterion, loader, device, precision, phase, loss_
     model.eval()
     accumulator = _MetricAccumulator()
     coco = (CocoHBBAccumulator(image_size=image_size, ontology_classes=ontology_classes,
-                               iou_threshold=iou_threshold) if (phase.coco_eval or phase.name == "decoder_handoff") else None)
+                               iou_threshold=iou_threshold) if phase.coco_eval else None)
     for samples, targets, captions in loader:
         samples, targets = samples.to(device), move_targets_to_device(targets, device)
         with _autocast_context(device, precision):
@@ -282,8 +266,6 @@ def _phase_metric_lines(metrics, phase) -> list[str]:
     decoder_losses = ["val_decoder_token", "val_decoder_l1", "val_decoder_gsiou"]
     if phase.name == "encoder_pretrain":
         groups = [("encoder", encoder), ("encoder losses", encoder_losses)]
-    elif phase.name == "decoder_handoff":
-        groups = [("decoder", [*decoder, "AP"])]
     else:
         groups = [("losses", [*encoder_losses, *decoder_losses]),
                   ("encoder", encoder), ("decoder", decoder),
@@ -296,8 +278,6 @@ def _reported_metrics(metrics, phase) -> dict[str, float]:
     if phase.name == "encoder_pretrain":
         keys = ["val_loss", "encoder_span_mass", "encoder_coarse_iou",
                 *(k for k in metrics if k.startswith("val_encoder_"))]
-    elif phase.name == "decoder_handoff":
-        keys = ["val_loss", "decoder_box_iou", "decoder_span_mass", "decoder_grounded_recall", "AP"]
     else:
         return dict(metrics)
     return {key: metrics[key] for key in keys if key in metrics}
@@ -361,10 +341,6 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
         resume_checkpoint = _load_model_checkpoint(model, criterion, resume_path, data_split)
         if resume_checkpoint.get("phase", phase.name) != phase.name:
             raise ValueError("Resume checkpoint belongs to a different phase.")
-        if (phase.name == "decoder_handoff"
-                and resume_checkpoint.get("primary_metric", {}).get("name") != "AP"):
-            raise ValueError("Checkpoint selection metric differs. "
-                             "Start a fresh Phase 2 run.")
         start_epoch = int(resume_checkpoint.get("phase_epoch", -1)) + 1
         global_step = int(resume_checkpoint.get("global_step", 0))
         best_value = float(resume_checkpoint.get("best_value", float("-inf")))
@@ -383,14 +359,15 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
     accumulation = int(get(config, "training.accumulation_steps", 1))
     updates_per_epoch = max(1, math.ceil(len(train_loader) / accumulation))
     total_steps = phase.epochs * updates_per_epoch
-    scheduler_type = str(get(config, "scheduler.type", "cosine")).casefold()
+    scheduler_type = str(get(config, "scheduler.type", "step")).casefold()
     if resume_checkpoint is not None and scheduler_type != resume_checkpoint["scheduler"].get("type", "cosine"):
         raise ValueError("Cannot change scheduler type while resuming.")
     scheduler = build_scheduler(
         optimizer, total_steps=total_steps,
-        warmup_steps=round(total_steps * float(get(config, "scheduler.warmup_fraction", 0.05))),
+        warmup_steps=round(total_steps * float(get(config, "scheduler.warmup_fraction", 0.0))),
         min_lr_ratio=float(get(config, "scheduler.min_lr_ratio", 0.01)), scheduler_type=scheduler_type,
-        steps_per_epoch=updates_per_epoch, step_drop_last_epochs=get(config, "scheduler.step_drop_last_epochs", 10),
+        steps_per_epoch=updates_per_epoch,
+        step_drop_last_epochs=get(config, "scheduler.step_drop_last_epochs", max(1, phase.epochs // 10)),
         step_gamma=float(get(config, "scheduler.step_gamma", 0.1)),
     )
     scheduler.set_phase_scales(encoder=phase.encoder_lr_scale, decoder=phase.decoder_lr_scale)
@@ -420,13 +397,13 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
         print(f"initialized from: {initialization_source}")
     print(f"decoder={'on' if phase.run_decoder else 'off'} encoder_trainable={phase.encoder_trainable} "
           f"decoder_trainable={phase.decoder_trainable} "
-          f"coco_eval={phase.coco_eval or phase.name == 'decoder_handoff'}")
+          f"coco_eval={phase.coco_eval}")
     metrics_path = phase_output / "metrics.csv"
     if resume is None and metrics_path.exists():
         metrics_path.unlink()
     optimizer.zero_grad(set_to_none=True)
     for epoch in range(start_epoch, phase.epochs):
-        loss_scales = _phase_loss_scales(phase, epoch)
+        loss_scales = phase.loss_scales
         if hasattr(train_loader.dataset, "set_epoch"):
             train_loader.dataset.set_epoch(epoch)
         model.train()

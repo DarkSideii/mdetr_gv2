@@ -16,7 +16,7 @@ def optimizer():
     ], weight_decay=0.)
 
 
-@pytest.mark.parametrize('epochs,tail', [(200, 20), (30, 3), (100, 10)])
+@pytest.mark.parametrize('epochs,tail', [(200, 20), (100, 10), (10, 1)])
 @pytest.mark.parametrize('updates', [1, 3, 91])
 def test_step_recipe_drops_only_for_final_ten_percent(modules, epochs, tail, updates):
     opt = optimizer()
@@ -72,17 +72,17 @@ def test_scheduler_rejects_changed_type_and_update_count(modules):
         other.load_state_dict(step.state_dict())
 
 
-def test_optimizer_includes_learned_queries_in_phase_two(modules):
+def test_optimizer_includes_encoder_and_queries_in_phase_two(modules):
     model = make_model(modules, num_queries=17)
-    phase = modules.trainer.build_training_phase({}, 'decoder_handoff')
+    phase = modules.trainer.build_training_phase({}, 'joint')
     modules.trainer._set_phase_trainability(model, phase, modules.trainer._capture_base_trainability(model))
     opt = modules.optim.build_optimizer(model, {})
-    assert all(g['side'] == 'decoder' for g in opt.param_groups)
+    assert {g['side'] for g in opt.param_groups} == {'encoder', 'decoder'}
     included = {id(p) for g in opt.param_groups for p in g['params']}
     assert id(model.decoder.learned_queries.query_pos.weight) in included
     assert id(model.decoder.ref_point_head.weight) in included
     assert id(model.decoder.box_heads[0].layers[-1].weight) in included
-    assert not any(id(p) in included for p in model.encoder.parameters())
+    assert all(id(p) in included for p in model.encoder.parameters())
 
 
 @pytest.mark.parametrize('kind', ['cosine', 'step'])

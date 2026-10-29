@@ -89,7 +89,6 @@ def validate_config(config: dict[str, Any]) -> None:
     if dataset_type not in {"dota", "fair1m"}:
         raise ConfigError("data.dataset_type must be 'dota' or 'fair1m'.")
 
-
     for key in ("model.query_mode", "model.dynamic_queries",
                 "loss.weights.encoder_objectness", "training.metrics.seed_topk"):
         if get(config, key) is not None:
@@ -196,8 +195,13 @@ def validate_config(config: dict[str, Any]) -> None:
         "loss.weights.decoder_auxiliary",
     ):
         value = get(config, key)
-        if value is not None and float(value) < 0:
-            raise ConfigError(f"{key} must be non-negative.")
+        if value is not None:
+            try:
+                valid = not isinstance(value, bool) and math.isfinite(float(value)) and float(value) >= 0
+            except (TypeError, ValueError):
+                valid = False
+            if not valid:
+                raise ConfigError(f"{key} must be a finite non-negative number.")
 
     if get(config, "training.epochs") is not None:
         raise ConfigError(
@@ -206,24 +210,36 @@ def validate_config(config: dict[str, Any]) -> None:
 
     phase_defaults = {
         "encoder_pretrain": 200,
-        "decoder_handoff": 30,
-        "joint": 38,
+        "joint": 100,
         "localization": 10,
     }
+    phases = get(config, "training.phases", {})
+    if not isinstance(phases, dict):
+        raise ConfigError("training.phases must be a mapping.")
+    unknown = set(phases) - set(phase_defaults)
+    if unknown:
+        raise ConfigError(
+            f"Unsupported training phases: {', '.join(sorted(map(str, unknown)))}. "
+            "Use encoder_pretrain, joint, and optional localization; decoder_handoff was removed."
+        )
     for name, default in phase_defaults.items():
-        epochs = int(get(config, f"training.phases.{name}.epochs", default))
-        if epochs < 1:
-            raise ConfigError(
-                f"training.phases.{name}.epochs must be a positive integer."
-            )
+        values = phases.get(name, {})
+        if not isinstance(values, dict):
+            raise ConfigError(f"training.phases.{name} must be a mapping.")
+        for key in ("auxiliary_start", "auxiliary_end"):
+            if key in values:
+                raise ConfigError(f"Remove training.phases.{name}.{key}; auxiliary weights are fixed.")
+        epochs = values.get("epochs", default)
+        if isinstance(epochs, bool) or not isinstance(epochs, int) or epochs < 1:
+            raise ConfigError(f"training.phases.{name}.epochs must be a positive integer.")
 
     scheduler = get(config, "scheduler", {})
     if not isinstance(scheduler, dict):
         raise ConfigError("scheduler must be a mapping.")
-    if str(scheduler.get("type", "cosine")).casefold() not in {"cosine", "step"}:
+    if str(scheduler.get("type", "step")).casefold() not in {"cosine", "step"}:
         raise ConfigError("scheduler.type must be 'cosine' or 'step'.")
     for key, default, lower, upper, strict_upper in (
-        ("warmup_fraction", 0.05, 0.0, 1.0, True),
+        ("warmup_fraction", 0.0, 0.0, 1.0, True),
         ("min_lr_ratio", 0.01, 0.0, 1.0, False),
         ("step_gamma", 0.1, 0.0, 1.0, True),
     ):
@@ -239,17 +255,14 @@ def validate_config(config: dict[str, Any]) -> None:
         )
         if invalid:
             raise ConfigError(f"Invalid scheduler.{key}: {raw_value!r}.")
-    last_epochs = scheduler.get("step_drop_last_epochs", 10)
+    last_epochs = scheduler.get("step_drop_last_epochs", 1)
     if isinstance(last_epochs, bool) or not isinstance(last_epochs, int) or last_epochs < 1:
         raise ConfigError("scheduler.step_drop_last_epochs must be a positive integer.")
-    # Check the drop against ONLY the selected phase in build_scheduler(). Other
-    # phases can be shorter and may use cosine when they are run separately.
+    # An omitted tail defaults to max(1, epochs // 10) for the selected phase.
+    # build_scheduler() validates it against that phase's epoch count.
 
     phase_scale_keys = (
         "training.phases.encoder_pretrain.encoder_lr_scale",
-        "training.phases.decoder_handoff.decoder_lr_scale",
-        "training.phases.decoder_handoff.auxiliary_start",
-        "training.phases.decoder_handoff.auxiliary_end",
         "training.phases.joint.encoder_lr_scale",
         "training.phases.joint.decoder_lr_scale",
         "training.phases.joint.encoder_loss_scale",
@@ -264,8 +277,13 @@ def validate_config(config: dict[str, Any]) -> None:
     )
     for key in phase_scale_keys:
         value = get(config, key)
-        if value is not None and float(value) < 0:
-            raise ConfigError(f"{key} must be non-negative.")
+        if value is not None:
+            try:
+                valid = not isinstance(value, bool) and math.isfinite(float(value)) and float(value) >= 0
+            except (TypeError, ValueError):
+                valid = False
+            if not valid:
+                raise ConfigError(f"{key} must be a finite non-negative number.")
 
     iou_threshold = float(get(config, "training.metrics.iou_threshold", 0.5))
     if not 0 < iou_threshold <= 1:

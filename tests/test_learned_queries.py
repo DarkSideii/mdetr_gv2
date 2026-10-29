@@ -43,7 +43,7 @@ def test_zero_content_and_image_independent_positions(modules):
     assert first.query_pos.requires_grad
 
 
-@pytest.mark.parametrize('phase_name', ['encoder_pretrain', 'decoder_handoff', 'joint'])
+@pytest.mark.parametrize('phase_name', ['encoder_pretrain', 'joint', 'localization'])
 def test_phase_trainability(modules, phase_name):
     model = make_model(modules, num_queries=10)
     phase = modules.trainer.build_training_phase({}, phase_name)
@@ -145,10 +145,11 @@ def test_phase_metrics_and_selection(modules):
     metrics = acc.means()
     assert {'encoder_span_mass', 'encoder_coarse_iou', 'decoder_span_mass', 'decoder_box_iou'} <= metrics.keys()
     assert not any('seed' in k or 'objectness' in k or 'gain' in k for k in metrics)
-    metrics.update(val_loss=1.2, AP=.2)
-    for phase_name in ('encoder_pretrain', 'decoder_handoff', 'joint'):
+    metrics.update(val_loss=1.2, AP=.2, AP75=.1)
+    for phase_name in ('encoder_pretrain', 'joint', 'localization'):
         phase = t.build_training_phase({}, phase_name)
-        expected = ('negative_val_loss', -1.2) if phase_name == 'encoder_pretrain' else ('AP', .2)
+        expected = {'encoder_pretrain': ('negative_val_loss', -1.2),
+                    'joint': ('AP', .2), 'localization': ('AP75', .1)}[phase_name]
         assert t._primary_metric(metrics, phase) == expected
         assert t._phase_metric_lines(metrics, phase)
 
