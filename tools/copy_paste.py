@@ -9,6 +9,7 @@ import csv
 import json
 import math
 import shutil
+import sys
 from collections import Counter, defaultdict
 from dataclasses import replace
 from functools import lru_cache
@@ -731,48 +732,49 @@ def sheets(args: argparse.Namespace) -> None:
     print(f"Contact sheets: {root/'review'}")
 
 
-def parser() -> argparse.ArgumentParser:
+def parser(*, utility: bool = False) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
-    sub = p.add_subparsers(dest="command", required=True)
-    g = sub.add_parser("generate", help="Create multi-object HBB composites, not automatically approved")
-    add_input_args(g)
-    add_rare_args(g)
-    g.add_argument("--count", type=int, default=500, help="Target number of composites, not pasted objects")
-    g.add_argument("--min-objects", type=int, default=1)
-    g.add_argument("--max-objects", type=int, default=4, help="Random target count per composite; may fall back to min-objects")
-    g.add_argument("--scale-min", type=float, default=.8)
-    g.add_argument("--scale-max", type=float, default=1.2)
-    g.add_argument("--context", choices=["random", "any", "same-class"], default="random",
+    if utility:
+        sub = p.add_subparsers(dest="command", required=True)
+        a = sub.add_parser("approve", help="Export accepted candidates")
+        a.add_argument("--candidates", type=Path, nargs="+", required=True)
+        a.add_argument("--out", type=Path, required=True)
+        a.set_defaults(func=approve)
+        sheets_parser = sub.add_parser("sheets", help="Regenerate candidate contact sheets")
+        sheets_parser.add_argument("--candidates", type=Path, required=True)
+        sheets_parser.add_argument("--sheet-size", type=int, default=25)
+        sheets_parser.set_defaults(func=sheets)
+        return p
+    add_input_args(p)
+    add_rare_args(p)
+    p.add_argument("--count", type=int, default=500, help="Target number of composites, not pasted objects")
+    p.add_argument("--min-objects", type=int, default=1)
+    p.add_argument("--max-objects", type=int, default=4, help="Random target count per composite; may fall back to min-objects")
+    p.add_argument("--scale-min", type=float, default=.8)
+    p.add_argument("--scale-max", type=float, default=1.2)
+    p.add_argument("--context", choices=["random", "any", "same-class"], default="random",
                    help="random/any: random-safe positions, not semantic context matching")
-    g.add_argument("--placement-regions", type=Path, help="Optional CSV: image,x0,y0,x1,y1,class; coordinates inclusive")
-    g.add_argument("--min-object-side", type=float, default=4., help="Minimum HBB side before AND after scaling")
-    g.add_argument("--edge-margin", type=int, default=5, help="Whole-crop distance from recipient edge")
-    g.add_argument("--gap", type=int, default=2, help="Clear pixels between crop supports and existing HBBs/crops")
-    g.add_argument("--max-paste-fraction", type=float, default=.30, help="Total rectangular paste area / recipient area cap")
-    g.add_argument("--max-instance-uses", type=int, default=4, help="Per original donor instance across successful composites")
-    g.add_argument("--max-donor-uses", type=int, default=8, help="Per donor image across successful composites")
-    g.add_argument("--max-recipient-uses", type=int, default=2)
-    g.add_argument("--max-group-uses", type=int, default=50, help="Combined donor/recipient appearances per source group")
-    g.add_argument("--max-border-difference", type=float, default=None, help="Optional RGB-border filter; disabled by default")
-    g.add_argument("--placement-trials", type=int, default=100)
-    g.add_argument("--donor-trials", type=int, default=40, help="Donor/scale proposals per insertion slot")
-    g.add_argument("--max-attempts", type=int, default=50000, help="Maximum recipient-composite proposals")
-    g.add_argument("--sheet-size", type=int, default=25)
-    g.add_argument("--seed", type=int, default=42)
-    g.set_defaults(func=generate)
-    a = sub.add_parser("approve", help="Export only accept rows; compatible with existing oversampled candidates")
-    a.add_argument("--candidates", type=Path, nargs="+", required=True)
-    a.add_argument("--out", type=Path, required=True)
-    a.set_defaults(func=approve)
-    s = sub.add_parser("sheets", help="Rebuild sheets only, preserving all review.csv decisions")
-    s.add_argument("--candidates", type=Path, required=True)
-    s.add_argument("--sheet-size", type=int, default=25)
-    s.set_defaults(func=sheets)
+    p.add_argument("--placement-regions", type=Path, help="Optional CSV: image,x0,y0,x1,y1,class; coordinates inclusive")
+    p.add_argument("--min-object-side", type=float, default=4., help="Minimum HBB side before AND after scaling")
+    p.add_argument("--edge-margin", type=int, default=5, help="Whole-crop distance from recipient edge")
+    p.add_argument("--gap", type=int, default=2, help="Clear pixels between crop supports and existing HBBs/crops")
+    p.add_argument("--max-paste-fraction", type=float, default=.30, help="Total rectangular paste area / recipient area cap")
+    p.add_argument("--max-instance-uses", type=int, default=4, help="Per original donor instance across successful composites")
+    p.add_argument("--max-donor-uses", type=int, default=8, help="Per donor image across successful composites")
+    p.add_argument("--max-recipient-uses", type=int, default=2)
+    p.add_argument("--max-group-uses", type=int, default=50, help="Combined donor/recipient appearances per source group")
+    p.add_argument("--max-border-difference", type=float, default=None, help="Optional RGB-border filter; disabled by default")
+    p.add_argument("--placement-trials", type=int, default=100)
+    p.add_argument("--donor-trials", type=int, default=40, help="Donor/scale proposals per insertion slot")
+    p.add_argument("--max-attempts", type=int, default=50000, help="Maximum recipient-composite proposals")
+    p.add_argument("--sheet-size", type=int, default=25)
+    p.add_argument("--seed", type=int, default=42)
+    p.set_defaults(func=generate)
     return p
 
 
 def main() -> None:
-    p = parser()
+    p = parser(utility=len(sys.argv) > 1 and sys.argv[1] in {"approve", "sheets"})
     args = p.parse_args()
     try:
         args.func(args)

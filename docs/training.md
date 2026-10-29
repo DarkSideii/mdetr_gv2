@@ -102,7 +102,7 @@ Old phase/ramp settings are rejected rather than silently ignored. Local
 
 ## Copy-Paste composition
 
-`python -m tools.copy_paste generate` uses the existing seeded donor selection,
+`python -m tools.copy_paste` uses the existing seeded donor selection,
 resize, safe placement, review and approval workflow. Its output images blend
 only the annotation-aligned object support into recipient pixels:
 
@@ -128,7 +128,7 @@ captions before associating captions with newly generated images. Existing
 composites, annotations, captions and approved datasets are not modified
 by changing the generator.
 
-The only commands are `generate`, `approve`, and `sheets`. Install the
-project dependencies, including OpenCV, in the MDETR environment. Check
-`python -m tools.copy_paste generate --help` for the standard generation
-arguments.
+Run `python -m tools.copy_paste` to generate images; `approve` and `sheets`
+remain subcommands. Install the project dependencies, including OpenCV,
+in the MDETR environment. Check `python -m tools.copy_paste --help` for
+standard generation arguments.
