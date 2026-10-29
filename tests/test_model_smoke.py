@@ -98,9 +98,12 @@ def test_real_training_loop_accumulation_and_resume(modules, tmp_path, monkeypat
             for _ in range(3):
                 yield torch.ones(1, 2), [], ['ship']
     class Model(nn.Module):
+        load_checkpoint_weights = modules.model.MDETRGv2.load_checkpoint_weights
+
         def __init__(self):
             super().__init__()
             self.encoder, self.decoder = nn.Linear(2, 1), nn.Linear(1, 1)
+            self.decoder.query_design = modules.common['LearnedPointDecoder'].query_design
         def forward(self, samples, captions, encoder_only=False):
             assert encoder_only
             return self.encoder(samples)

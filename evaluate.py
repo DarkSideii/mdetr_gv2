@@ -61,7 +61,7 @@ def main() -> int:
         config, split=args.split, training_split=training_split,
     )
     model = build_model(config).to(device)
-    model.load_state_dict(checkpoint["model"], strict=True)
+    model.load_checkpoint_weights(checkpoint)
     ontology = get_ontology(get(config, "data.dataset_type"))
     metrics = evaluate(
         model=model,

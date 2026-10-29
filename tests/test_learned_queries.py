@@ -28,7 +28,7 @@ def test_forward_shapes_and_gradients(modules, count):
     loss['loss_total'].backward()
     for parameter in (model.decoder.learned_queries.query_pos.weight,
                       model.decoder.ref_point_head.weight,
-                      model.decoder.refine_heads[0].weight,
+                      model.decoder.box_heads[0].layers[-1].weight,
                       model.decoder.layers[0].grounding_fusion.no_object.weight):
         assert parameter.grad is not None and torch.isfinite(parameter.grad).all()
         assert parameter.grad.abs().sum() > 0
@@ -117,7 +117,7 @@ def test_encoder_boxes_are_not_decoder_initialization(modules):
     torch.testing.assert_close(before['pred_token_logits'], after['pred_token_logits'], rtol=0, atol=0)
 
 
-def test_box_readout_does_not_move_attention_references(modules):
+def test_box_readout_refines_next_attention_references(modules):
     model = make_model(modules).eval()
     memory = torch.randn(2, 21, 32)
     q = model.decoder.learned_queries(memory)
@@ -127,11 +127,30 @@ def test_box_readout_does_not_move_attention_references(modules):
                   text_tokens=torch.randn(2, 5, 32), valid_token_mask=torch.ones(2, 5, dtype=torch.bool))
     before = model.decoder(q.content, q.query_pos, q.query_mask, **kwargs)
     with torch.no_grad():
-        model.decoder.box_heads[0].layers[-1].bias.add_(2.)
+        model.decoder.box_heads[0].layers[-1].bias[:2].add_(.2)
     after = model.decoder(q.content, q.query_pos, q.query_mask, **kwargs)
     assert not torch.equal(before.boxes[-1], after.boxes[-1])
-    for a, b in zip(before.reference_points, after.reference_points):
-        torch.testing.assert_close(a, b, rtol=0, atol=0)
+    torch.testing.assert_close(before.initial_reference_points, after.initial_reference_points, rtol=0, atol=0)
+    assert not torch.equal(before.reference_points[1], after.reference_points[1])
+    assert not hasattr(model.decoder, 'refine_heads')
+    for result in (before, after):
+        for index, reference in enumerate(result.reference_points[1:], 1):
+            torch.testing.assert_close(reference, result.boxes[index - 1][..., :2].detach(), rtol=0, atol=0)
+            assert not reference.requires_grad
+
+
+def test_center_loss_directly_supervises_initial_references(modules):
+    model = make_model(modules).eval()
+    samples, captions, _ = batch()
+    output = model(samples, captions)
+    first_xy = output['aux_outputs'][0]['pred_boxes'][..., :2]
+    torch.testing.assert_close(first_xy, output['initial_reference_points'])
+    # XY output weights start at zero, isolating the direct reference -> box path.
+    first_xy.sum().backward()
+    for parameter in (model.decoder.ref_point_head.weight,
+                      model.decoder.learned_queries.query_pos.weight):
+        assert parameter.grad is not None and torch.isfinite(parameter.grad).all()
+        assert parameter.grad.abs().sum() > 0
 
 
 def test_phase_metrics_and_selection(modules):
@@ -157,7 +176,8 @@ def test_phase_metrics_and_selection(modules):
 def test_strict_checkpoint_roundtrip(modules, tmp_path):
     model = make_model(modules, num_queries=17)
     state = {'model': model.state_dict(), 'criterion': criterion(modules).state_dict(),
-             'data_split': {'fingerprint': 'test'}}
+             'data_split': {'fingerprint': 'test'}, 'phase': 'joint',
+             'query_design': model.decoder.query_design}
     path = tmp_path/'checkpoint.pt'
     torch.save(state, path)
     restored = make_model(modules, seed=9, num_queries=17)
@@ -168,6 +188,60 @@ def test_strict_checkpoint_roundtrip(modules, tmp_path):
         modules.trainer._load_model_checkpoint(make_model(modules, num_queries=18), criterion(modules), path, state['data_split'])
     with pytest.raises(ValueError, match='split differ'):
         modules.trainer._load_model_checkpoint(restored, criterion(modules), path, {})
+
+
+def test_phase_one_transfer_preserves_fresh_decoder(modules, tmp_path):
+    source = make_model(modules, num_queries=17)
+    state = {'model': source.state_dict(), 'phase': 'encoder_pretrain',
+             'query_design': 'mdetr_g_2d_v2', 'data_split': {'fingerprint': 'test'}}
+    # Old Phase 1 checkpoints include the now-removed, untrained refinement heads.
+    state['model']['decoder.refine_heads.0.weight'] = torch.randn(2, 32)
+    state['model']['decoder.refine_heads.0.bias'] = torch.randn(2)
+    path = tmp_path/'encoder.pt'
+    torch.save(state, path)
+    restored = make_model(modules, seed=9, num_queries=11)
+    fresh_decoder = deepcopy(restored.decoder.state_dict())
+    with pytest.raises(ValueError, match='decoder design'):
+        modules.trainer._load_model_checkpoint(restored, criterion(modules), path, state['data_split'])
+    modules.trainer._load_model_checkpoint(
+        restored, criterion(modules), path, state['data_split'], allow_encoder_pretrain=True)
+    for key, value in restored.state_dict().items():
+        if not key.startswith('decoder.'):
+            torch.testing.assert_close(value, state['model'][key], rtol=0, atol=0)
+    for key, value in restored.decoder.state_dict().items():
+        torch.testing.assert_close(value, fresh_decoder[key], rtol=0, atol=0)
+    with pytest.raises(ValueError, match='split differ'):
+        modules.trainer._load_model_checkpoint(
+            restored, criterion(modules), path, {}, allow_encoder_pretrain=True)
+
+
+@pytest.mark.parametrize('corruption', ['missing', 'unexpected', 'shape'])
+def test_phase_one_transfer_strictly_validates_encoder(modules, corruption):
+    model = make_model(modules)
+    before = deepcopy(model.state_dict())
+    state = deepcopy(before)
+    key = next(key for key in state if key.startswith('encoder.') and state[key].ndim > 1)
+    if corruption == 'missing':
+        del state[key]
+    elif corruption == 'unexpected':
+        state['encoder.unexpected'] = torch.ones(1)
+    else:
+        state[key] = torch.ones(1)
+    with pytest.raises(RuntimeError, match='Phase 1 encoder'):
+        model.load_checkpoint_weights({'model': state, 'phase': 'encoder_pretrain'},
+                                      allow_encoder_pretrain=True)
+    for key, value in model.state_dict().items():
+        torch.testing.assert_close(value, before[key], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('design', [None, 'mdetr_g_2d_v2'])
+@pytest.mark.parametrize('allow_encoder_pretrain', [False, True])
+def test_old_trained_decoder_rejected_even_with_matching_keys(modules, design, allow_encoder_pretrain):
+    # A one-layer old decoder has no refine_heads, so strict keys alone are insufficient.
+    model = make_model(modules, decoder_layers=1)
+    checkpoint = {'model': model.state_dict(), 'phase': 'joint', 'query_design': design}
+    with pytest.raises(ValueError, match='decoder design'):
+        model.load_checkpoint_weights(checkpoint, allow_encoder_pretrain=allow_encoder_pretrain)
 
 
 def test_postprocess_does_not_export_binary_objectness(modules):

@@ -305,12 +305,13 @@ def _write_metrics_csv(path: Path, row: dict[str, Any]) -> None:
         writer.writerow(row)
 
 
-def _load_model_checkpoint(model, criterion, checkpoint_path: Path, expected_data_split) -> dict[str, Any]:
+def _load_model_checkpoint(model, criterion, checkpoint_path: Path, expected_data_split, *,
+                           allow_encoder_pretrain: bool = False) -> dict[str, Any]:
     if not checkpoint_path.is_file():
         raise FileNotFoundError(f"Checkpoint does not exist: {checkpoint_path}")
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     check_checkpoint_split(checkpoint, expected_data_split)
-    model.load_state_dict(checkpoint["model"], strict=True)
+    model.load_checkpoint_weights(checkpoint, allow_encoder_pretrain=allow_encoder_pretrain)
     criterion.load_state_dict(checkpoint.get("criterion", {}), strict=True)
     return checkpoint
 
@@ -350,7 +351,12 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
         resolved_init = (Path(init_checkpoint).expanduser().resolve() if init_checkpoint else
                          output_root / previous / "checkpoint_best.pt" if previous else None)
         if resolved_init is not None:
-            _load_model_checkpoint(model, criterion, resolved_init, data_split)
+            initialized = _load_model_checkpoint(
+                model, criterion, resolved_init, data_split,
+                allow_encoder_pretrain=phase.name == "joint",
+            )
+            if phase.name == "joint" and initialized.get("phase") == "encoder_pretrain":
+                print("Loaded Phase 1 encoder weights; the reference-coupled decoder starts fresh.")
             initialization_source = str(resolved_init)
     model.train()
     criterion.train()
@@ -470,7 +476,7 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
             "best_value": best_value, "validation_metrics": reported,
             "primary_metric": {"name": primary_name, "value": primary_value},
             "initialization_source": initialization_source, "config": config,
-            "query_design": "mdetr_g_2d_v2",
+            "query_design": model.decoder.query_design,
         }
         torch.save(checkpoint, phase_output / "checkpoint_last.pt")
         if improved:

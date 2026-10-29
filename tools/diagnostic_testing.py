@@ -358,10 +358,11 @@ def load_inputs(args, out: Path):
         raise ValueError('Diagnostic output must be outside the real dataset and original training output.')
     config.setdefault('training', {}).update(output_dir=str(out / 'loader_state'), workers=0)
     saved_split = training_root / 'train_val_split.json'
-    if saved_split.is_file():
-        destination = out / 'loader_state' / 'train_val_split.json'
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(saved_split, destination)
+    if not saved_split.is_file():
+        raise FileNotFoundError(f'Original training split is required: {saved_split}. Do not regenerate it.')
+    destination = out / 'loader_state' / 'train_val_split.json'
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(saved_split, destination)
     train_loader, val_loader = build_dataloaders(config)
     check_checkpoint_split(cp, val_loader.dataset.split_metadata)
     if val_loader.dataset.role != 'val' or val_loader.dataset.transforms.train:
@@ -441,12 +442,12 @@ def autocast(device, precision):
     return torch.autocast('cuda', dtype={'fp16': torch.float16, 'bf16': torch.bfloat16}[precision])
 
 
-def load_model(cp: dict, config: dict, device):
+def load_model(cp: dict, config: dict, device, *, allow_encoder_pretrain: bool = False):
     from src.build import build_model
     construction = deepcopy(config)
     construction.setdefault('model', {}).setdefault('backbone', {})['pretrained'] = False
     model = build_model(construction)
-    model.load_state_dict(cp['model'], strict=True)
+    model.load_checkpoint_weights(cp, allow_encoder_pretrain=allow_encoder_pretrain)
     return model.to(device).eval()
 
 
@@ -936,7 +937,7 @@ def run_probe(cp, config, training, evaluation, args, out: Path, *, memorize: bo
     from src.utils import move_targets_to_device
     seed_all(args.seed)
     device, precision = device_and_precision(args, config)
-    model = load_model(cp, config, device)
+    model = load_model(cp, config, device, allow_encoder_pretrain=memorize)
     phase = build_training_phase(config, 'joint')
     base = _capture_base_trainability(model)
     _set_phase_trainability(model, phase, base)

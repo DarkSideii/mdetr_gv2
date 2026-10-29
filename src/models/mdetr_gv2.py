@@ -90,6 +90,35 @@ class MDETRGv2(nn.Module):
             rope_scale=rope_scale,
         )
 
+    def load_checkpoint_weights(
+        self, checkpoint: dict[str, Any], *, allow_encoder_pretrain: bool = False,
+    ) -> None:
+        """Strictly restore this decoder, or transfer only a Phase 1 encoder."""
+        state = checkpoint["model"]
+        if allow_encoder_pretrain and checkpoint.get("phase") == "encoder_pretrain":
+            current = self.state_dict()
+            encoder = {key: value for key, value in state.items() if not key.startswith("decoder.")}
+            expected = {key for key in current if not key.startswith("decoder.")}
+            missing, unexpected = expected - encoder.keys(), encoder.keys() - expected
+            if missing or unexpected:
+                raise RuntimeError(
+                    "Phase 1 encoder keys do not match: "
+                    f"missing={sorted(missing)}, unexpected={sorted(unexpected)}"
+                )
+            mismatched = [key for key in encoder if encoder[key].shape != current[key].shape]
+            if mismatched:
+                raise RuntimeError(f"Phase 1 encoder size mismatch: {sorted(mismatched)}")
+            # Decoder tensors remain freshly initialized, including the new box semantics.
+            current.update(encoder)
+            state = current
+        elif checkpoint.get("query_design") != self.decoder.query_design:
+            raise ValueError(
+                f"Checkpoint decoder design {checkpoint.get('query_design')!r} is incompatible "
+                f"with {self.decoder.query_design!r}. Initialize joint training from an "
+                "encoder_pretrain checkpoint; do not resume or evaluate the old decoder."
+            )
+        self.load_state_dict(state, strict=True)
+
     def _encode(
         self,
         samples: NestedTensor,
