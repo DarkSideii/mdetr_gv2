@@ -104,35 +104,49 @@ Old phase/ramp settings are rejected rather than silently ignored. Local
 ## Appearance-only Copy-Paste refinement (experimental)
 
 The original Copy-Paste generator and approved dataset remain unchanged. For
-an offline A/B comparison, replay the EXISTING composite objects into their
-original real recipients with a bounding-box-tight crop, conservative RGB
-background matching (per-channel shift <= 12), and a <= 2-pixel alpha feather.
-No new objects, coordinates, scales or captions are generated.
+an offline A/B comparison, `refine` replays the EXISTING pasted objects into
+their original real recipients, using a bounding-box-tight crop, conservative
+RGB background matching (per-channel shift capped at 12), a <=2-pixel alpha
+feather, **and** OpenCV Poisson (NORMAL_CLONE) gradient-domain blending.
 
-The output is a new sibling `imagev2/` next to `images/`, containing the
-same PNG names. Original `images/`, `annotations/` and `captions.csv`
-remain untouched. Objects under 10 pixels on their shortest side keep the
-original donor pixels to avoid washing out tiny targets. The script refuses
-any pasted bounding-box overlap with an existing or earlier pasted box.
+To avoid washing out satellite targets, Poisson is limited to boxes at least
+24 pixels on their shorter side, and its contribution is capped at 50% of the
+final result. Boxes 10–23 pixels use the original tight RGB/feather method;
+smaller boxes keep the original donor crop without new blending. Since only
+horizontal bounding boxes are available (not segmentation masks), some
+background inside the box remains and the Poisson method can alter object
+appearance. Inspect the results and DINOv3 distance before adopting it.
 
-No manifest is required. The tool reconstructs the ORIGINAL recipient by
-matching unchanged image pixels against `real-root/train/images`, then
-requires an exact original annotation prefix and sufficient pixel agreement.
-If those safeguards cannot identify a recipient unambiguously, it stops
-without publishing a partial `imagev2/`. Seed 42 controls only deterministic
-matching probes; the saved composite pixels preserve the exact objects and
-placements regardless of random generator draw order.
+The output is a new sibling `imagev2/` next to `images/`, using the SAME PNG
+filenames. Original `images/`, `annotations/` and `captions.csv` remain
+untouched. Overlap between existing and pasted bounding boxes is rejected.
+No manifest is needed. The original recipient is recovered by matching exact
+unchanged pixels and original annotation prefixes. Ambiguous matches abort
+the process; a partial `imagev2/` directory is never published.
+
+Seed 42 is used only for deterministic recipient-matching probes. Objects,
+donors, placements, scales and captions are replayed, never sampled again.
 
 ```bash
+source /home/halox6000/mdetrgv2-env/bin/activate
+python -m pip install --no-deps opencv-python-headless==4.10.0.84
+
+cd /home/halox6000/mdetr_gv2
+# If imagev2 already exists, back it up first; this command will not overwrite.
+CP=/home/halox6000/Desktop/synthetic_data/dota_copy_paste
+if [ -d "$CP/imagev2" ]; then mv "$CP/imagev2" "$CP/imagev2_pre_poisson_$(date +%Y%m%d_%H%M%S)"; fi
+
 python -m tools.copy_paste refine \
   --real-root /home/halox6000/Desktop/dotav15_chips_704 \
-  --cp-root /home/halox6000/Desktop/synthetic_data/dota_copy_paste \
-  --out-name imagev2 --seed 42
+  --cp-root "$CP" --out-name imagev2 \
+  --seed 42 --feather 2 --max-color-shift 12 \
+  --min-refine-side 10 --poisson-strength 0.5 --poisson-min-side 24
 ```
 
-The images are staged for inspection and the DINOv3 A/B audit only; the
-training loader still uses `images/` unless deliberately changed later.
-Bounding boxes are HBB annotations, not segmentation masks: this removes
-donor background OUTSIDE the box but cannot perfectly separate object from
-background INSIDE the box. Judge visual quality and real-vs-v2 MMD before
-changing future Copy-Paste generation.
+For the independent DINOv3 audit, activate the DINOv3 environment and set
+`--cp-root` to `$CP/imagev2`. The audit finds the shared
+`$CP/annotations/` without changing them. Use a NEW `--out` directory
+so original Copy-Paste results remain available for comparison.
+
+This remains experimental; once accepted, integrate the successful
+blending into `generate` and remove the temporary `refine` code.

@@ -664,6 +664,10 @@ def parser() -> argparse.ArgumentParser:
                    help="Maximum per-channel background-matching adjustment")
     r.add_argument("--min-refine-side", type=float, default=10.0,
                    help="Preserve old donor crop for objects too small to blend safely")
+    r.add_argument("--poisson-strength", type=float, default=0.5,
+                   help="Poisson contribution [0,0.5] in final blend; 0 disables Poisson")
+    r.add_argument("--poisson-min-side", type=float, default=24.0,
+                   help="Minimum box side for Poisson blending (smaller uses only RGB + feather)")
     r.set_defaults(func=refine)
     g = sub.add_parser("generate", help="Create multi-object HBB composites, not automatically approved")
     add_input_args(g)

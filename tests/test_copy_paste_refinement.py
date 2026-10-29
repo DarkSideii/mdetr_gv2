@@ -45,7 +45,8 @@ def fixture(tmp_path):
 
 def args(real, cp, **extra):
     fields = dict(real_root=real, cp_root=cp, out_name="imagev2", seed=42,
-                  feather=2., max_color_shift=12., min_refine_side=10.)
+                  feather=2., max_color_shift=12., min_refine_side=10.,
+                  poisson_strength=0.5, poisson_min_side=24.)
     fields.update(extra)
     return SimpleNamespace(**fields)
 
@@ -89,3 +90,51 @@ def test_same_seed_and_pixels_yield_identical_images(tmp_path):
     assert (cp / "v2_first/cp2_a.png").read_bytes() == (
         cp / "v2_second/cp2_a.png"
     ).read_bytes()
+
+
+def test_poisson_blends_medium_object_and_preserves_verified_artifacts(tmp_path):
+    import json
+
+    real, cp, recipient = fixture(tmp_path)
+    composite = recipient.copy()
+    composite[15:55, 15:55] = np.array([190, 173, 144], dtype=np.uint8)
+    composite[21:51, 21:51] = np.array([245, 205, 100], dtype=np.uint8)
+    Image.fromarray(composite).save(cp / "images/cp2_a.png")
+    (cp / "annotations/cp2_a.txt").write_text(
+        annotation_file([(2, 2, 9, 9, "ship"), (21, 21, 50, 50, "plane")])
+    )
+    before_caption = (cp / "captions.csv").read_bytes()
+    before_box = (cp / "annotations/cp2_a.txt").read_bytes()
+    before_composite = (cp / "images/cp2_a.png").read_bytes()
+
+    refine_existing(args(real, cp))
+
+    report = json.loads((cp / "imagev2/_refinement_report.json").read_text())
+    assert report["objects_poisson_blended"] == 1
+    output = np.asarray(Image.open(cp / "imagev2/cp2_a.png"))
+    assert np.array_equal(output[16:20, 16:20], recipient[16:20, 16:20])
+    assert np.array_equal(output[2:10, 2:10], recipient[2:10, 2:10])
+    assert not np.array_equal(output[29:39, 29:39], recipient[29:39, 29:39])
+    assert (cp / "captions.csv").read_bytes() == before_caption
+    assert (cp / "annotations/cp2_a.txt").read_bytes() == before_box
+    assert (cp / "images/cp2_a.png").read_bytes() == before_composite
+
+
+def test_poisson_adds_real_pixel_effect_and_is_deterministic(tmp_path):
+    real, cp, recipient = fixture(tmp_path)
+    composite = recipient.copy()
+    patch = np.random.default_rng(197).integers(30, 240, size=(30, 30, 3), dtype=np.uint8)
+    composite[17:47, 17:47] = patch
+    Image.fromarray(composite).save(cp / "images/cp2_a.png")
+    (cp / "annotations/cp2_a.txt").write_text(
+        annotation_file([(2, 2, 9, 9, "ship"), (17, 17, 46, 46, "plane")])
+    )
+    refine_existing(args(real, cp, out_name="with_poisson"))
+    refine_existing(args(real, cp, out_name="alpha_only", poisson_strength=0.))
+    refine_existing(args(real, cp, out_name="repeat"))
+    poisson_bytes = (cp / "with_poisson/cp2_a.png").read_bytes()
+    assert poisson_bytes == (cp / "repeat/cp2_a.png").read_bytes()
+    poisson = np.asarray(Image.open(cp / "with_poisson/cp2_a.png"))
+    alpha = np.asarray(Image.open(cp / "alpha_only/cp2_a.png"))
+    assert np.any(poisson != alpha)
+    assert np.array_equal(poisson[:12], alpha[:12])

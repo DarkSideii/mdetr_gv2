@@ -1,4 +1,4 @@
-"""Replay Copy-Paste pixels into tight HBB crops without redrawing objects.
+"""Replay Copy-Paste pixels with HBB-tight and conservative Poisson blending.
 
 This optional, manifest-free refinement identifies each composite's original
 recipient by exact unchanged-background pixels. Existing composite pixels are
@@ -154,9 +154,47 @@ def _color_offset(source: np.ndarray, original: np.ndarray, box: Box,
     return np.clip(np.median(diff[changed], axis=0), -cap, cap).astype(np.float32)
 
 
+def _poisson_patch(destination: np.ndarray, corrected_source: np.ndarray, box: Box,
+                   *, mask_alpha: np.ndarray, l: int, t: int, r: int, b: int) -> np.ndarray:
+    """Poisson clone using a padded local ROI; only the bbox interior is eligible.
+
+    The donor buffer is not part of the mask. OpenCV returns RGB via BGR
+    conversion. The caller mixes this gradient-domain solution with the
+    direct feathered paste to prevent small satellite objects washing out.
+    """
+    try:
+        import cv2
+    except ImportError as exc:
+        raise RuntimeError("Poisson blending requires OpenCV: python -m pip install opencv-python-headless") from exc
+    height, width = destination.shape[:2]
+    pad = 8
+    x0, y0 = max(0, l - pad), max(0, t - pad)
+    x1, y1 = min(width, r + pad), min(height, b + pad)
+    background = np.ascontiguousarray(destination[y0:y1, x0:x1])
+    donor = background.copy()
+    donor[t-y0:b-y0, l-x0:r-x0] = corrected_source
+    mask = np.zeros(background.shape[:2], dtype=np.uint8)
+    inner = (mask_alpha > 0.0).astype(np.uint8) * 255
+    # OpenCV's Poisson solver needs a zero-mask border for an unambiguous ROI.
+    inner[[0, -1], :] = 0
+    inner[:, [0, -1]] = 0
+    mask[t-y0:b-y0, l-x0:r-x0] = inner
+    if cv2.countNonZero(mask) < 16:
+        raise ValueError("Insufficient Poisson mask support")
+    center = (background.shape[1] // 2, background.shape[0] // 2)
+    result = cv2.seamlessClone(
+        cv2.cvtColor(donor, cv2.COLOR_RGB2BGR),
+        cv2.cvtColor(background, cv2.COLOR_RGB2BGR),
+        mask, center, cv2.NORMAL_CLONE,
+    )
+    patch = cv2.cvtColor(result, cv2.COLOR_BGR2RGB)[t-y0:b-y0, l-x0:r-x0]
+    return patch.astype(np.float32)
+
+
 def _apply_tight_paste(destination: np.ndarray, source: np.ndarray, original: np.ndarray,
                        box: Box, *, feather: float, color_cap: float,
-                       min_refine_side: float) -> dict:
+                       min_refine_side: float, poisson_strength: float = 0.5,
+                       poisson_min_side: float = 24.0) -> dict:
     h, w = destination.shape[:2]
     short = min(box.x1 - box.x0, box.y1 - box.y0)
     if short < min_refine_side:
@@ -176,10 +214,22 @@ def _apply_tight_paste(destination: np.ndarray, source: np.ndarray, original: np
     width_px = min(feather, max(0.75, short / 6.0))
     alpha = (np.clip((signed_distance + 0.5) / width_px, 0, 1) * inside).astype(np.float32)
     shift = _color_offset(source, original, box, color_cap)
-    crop = source[t:b, l:r].astype(np.float32) - shift.reshape(1, 1, 3)
-    composite = np.clip(crop, 0, 255) * alpha[..., None] + destination[t:b, l:r] * (1 - alpha[..., None])
-    destination[t:b, l:r] = np.clip(np.rint(composite), 0, 255).astype(np.uint8)
-    return {"mode": "tight_hbb_blended", "shift_rgb": [round(float(v), 2) for v in shift]}
+    crop = np.clip(source[t:b, l:r].astype(np.float32) - shift.reshape(1, 1, 3), 0, 255)
+    background = destination[t:b, l:r].astype(np.float32)
+    # Previous conservative method: background-matched tight crop + alpha feather.
+    base = crop * alpha[..., None] + background * (1 - alpha[..., None])
+    mode = "tight_hbb_blended"
+    if poisson_strength > 0 and short >= poisson_min_side:
+        poisson = _poisson_patch(
+            destination, np.clip(np.rint(crop), 0, 255).astype(np.uint8), box,
+            mask_alpha=alpha, l=l, t=t, r=r, b=b,
+        )
+        # Preserve at least half of the original object signal: a full
+        # Poisson solution can flatten nearly uniform small satellite objects.
+        base = base * (1 - poisson_strength) + poisson * poisson_strength
+        mode = "tight_hbb_poisson_blended"
+    destination[t:b, l:r] = np.clip(np.rint(base), 0, 255).astype(np.uint8)
+    return {"mode": mode, "shift_rgb": [round(float(v), 2) for v in shift]}
 
 
 def _sha256(path: Path) -> str | None:
@@ -208,15 +258,24 @@ def refine_existing(args: argparse.Namespace) -> None:
         raise FileExistsError(f"Refusing to overwrite existing output: {out_dir}")
     if not (annotation_dir.is_dir() and real_annotation_dir.is_dir()):
         raise FileNotFoundError("Both Copy-Paste and original train annotations/ are required")
-    if args.feather <= 0 or args.max_color_shift < 0 or args.min_refine_side < 1:
-        raise ValueError("Invalid feather, color shift, or minimum side")
+    if (args.feather <= 0 or args.max_color_shift < 0 or args.min_refine_side < 1
+            or not 0 <= args.poisson_strength <= 0.5
+            or args.poisson_min_side < args.min_refine_side):
+        raise ValueError("Invalid feather, color shift, minimum side, or Poisson settings")
+    if args.poisson_strength > 0:
+        try:
+            import cv2  # noqa: F401 — checked once before processing
+        except ImportError as exc:
+            raise RuntimeError(
+                "Poisson blending requires OpenCV: python -m pip install opencv-python-headless"
+            ) from exc
     cp_images = _images(image_dir, png_only=True)
     index = RecipientIndex(real_image_dir, real_annotation_dir, args.seed)
     caption_path = cp_root / "captions.csv"
     captions_before = _sha256(caption_path)
     folder = Path(tempfile.mkdtemp(prefix="._imagev2_build_", dir=cp_root))
     report: list[dict] = []
-    total_refined = total_tiny = 0
+    total_refined = total_tiny = total_poisson = 0
     try:
         for i, path in enumerate(cp_images, 1):
             source = _rgb(path)
@@ -239,12 +298,16 @@ def refine_existing(args: argparse.Namespace) -> None:
                 # Preserve tiny supports first; tight replays then cannot be overwritten.
                 effect = _apply_tight_paste(destination, source, recipient.pixels, box,
                                             feather=args.feather, color_cap=args.max_color_shift,
-                                            min_refine_side=args.min_refine_side)
+                                            min_refine_side=args.min_refine_side,
+                                            poisson_strength=args.poisson_strength,
+                                            poisson_min_side=args.poisson_min_side)
                 effects.append({"box": list(box.xyxy), "class": box.label, **effect})
-                if effect["mode"] == "tight_hbb_blended":
-                    total_refined += 1
-                else:
+                if effect["mode"] == "preserved_tiny":
                     total_tiny += 1
+                else:
+                    total_refined += 1
+                    if effect["mode"] == "tight_hbb_poisson_blended":
+                        total_poisson += 1
             Image.fromarray(destination, "RGB").save(folder / path.name)
             report.append({"image": path.name, "recipient": recipient.path.name,
                            "original_exact_fraction": round(recipient.score, 5),
@@ -259,11 +322,14 @@ def refine_existing(args: argparse.Namespace) -> None:
             "recipient_dir": str(real_image_dir),
             "seed": args.seed, "seed_purpose": "deterministic recipient identification only; no donor or placement redraw",
             "original_image_count": len(cp_images), "images_written": len(report),
-            "objects_tight_blended": total_refined, "objects_preserved_tiny": total_tiny,
+            "objects_tight_blended": total_refined, "objects_poisson_blended": total_poisson,
+            "objects_preserved_tiny": total_tiny,
             "captions_sha256_unchanged": captions_before,
             "annotation_policy": "never written; all original bboxes, classes and captions retained",
             "feather": args.feather, "max_color_shift": args.max_color_shift,
             "min_refine_side": args.min_refine_side,
+            "poisson_strength": args.poisson_strength,
+            "poisson_min_side": args.poisson_min_side,
             "images": report,
         }
         (folder / "_refinement_report.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -271,7 +337,8 @@ def refine_existing(args: argparse.Namespace) -> None:
             raise FileExistsError(f"Refusing to overwrite existing output: {out_dir}")
         os.rename(folder, out_dir)
         print(f"Finished: {len(report)} images -> {out_dir}")
-        print(f"Objects blended={total_refined} | tiny objects preserved={total_tiny}")
+        print(f"Objects blended={total_refined} | Poisson blended={total_poisson} "
+              f"| tiny objects preserved={total_tiny}")
         print("Existing images/, annotations/, and captions.csv were not changed.")
     finally:
         if folder.exists():
