@@ -287,13 +287,6 @@ def color_for_label(label: str) -> Tuple[int, int, int]:
     )
 
 
-def fmt_coord(value: float) -> str:
-    rounded = round(value)
-    if abs(value - rounded) < 1e-6:
-        return str(int(rounded))
-    return f"{value:.1f}"
-
-
 def load_font(font_size: int) -> ImageFont.ImageFont:
     for name in ("DejaVuSans-Bold.ttf", "DejaVuSans.ttf"):
         try:
@@ -308,19 +301,11 @@ def draw_box(
     box: OverlayBox,
     font: ImageFont.ImageFont,
     line_width: int,
-    show_coordinates: bool,
 ) -> None:
     color = color_for_label(box.label)
     draw.rectangle((box.x1, box.y1, box.x2, box.y2), outline=color, width=line_width)
 
-    text = box.label
-    if show_coordinates:
-        text += (
-            f" [{fmt_coord(box.x1)},{fmt_coord(box.y1)},"
-            f"{fmt_coord(box.x2)},{fmt_coord(box.y2)}]"
-        )
-
-    text_bbox = draw.textbbox((0, 0), text, font=font)
+    text_bbox = draw.textbbox((0, 0), box.label, font=font)
     text_w = text_bbox[2] - text_bbox[0]
     text_h = text_bbox[3] - text_bbox[1]
 
@@ -333,7 +318,7 @@ def draw_box(
         (label_x, label_y, label_x + text_w + 8, label_y + text_h + 6),
         fill=color,
     )
-    draw.text((label_x + 4, label_y + 3), text, fill=(0, 0, 0), font=font)
+    draw.text((label_x + 4, label_y + 3), box.label, fill=(0, 0, 0), font=font)
 
 
 def output_path_for(pair: Pair, output_dir: Path) -> Path:
@@ -345,7 +330,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--image-dir", type=Path)
     parser.add_argument("--annotation-dir", type=Path)
     parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--show-coordinates", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--strict-classes", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--font-size", type=int, default=14)
     parser.add_argument("--line-width", type=int, default=2)
@@ -417,7 +401,7 @@ def main() -> int:
             continue
         draw = ImageDraw.Draw(canvas)
         for box in boxes:
-            draw_box(draw, box, font, args.line_width, args.show_coordinates)
+            draw_box(draw, box, font, args.line_width)
         canvas.save(output_path_for(pair, output), format="PNG", compress_level=3)
         counters["images"] += 1
         counters["boxes"] += len(boxes)
