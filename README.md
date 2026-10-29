@@ -79,13 +79,12 @@ python -u train.py --config configs/gv2_dota_learned.yaml \
 Existing learned Phase 1 checkpoints remain compatible; no repeat pretraining is
 required. Old decoder-handoff results are not deleted or loaded automatically.
 
-Copy-Paste and oversampling remain optional and unchanged. Joint training can
+Copy-Paste and oversampling remain optional. Joint training can
 attach approved training-only images via `--synthetic-root`,
 `--synthetic-captions` and `--set data.synthetic.oversample_root=...`.
 Validation remains real-only. Review visual distribution and blending before
 choosing a synthetic mix; semantic placement is not changed by this update.
 Use `--check-data-only` to validate loaders without constructing the model.
-See [training details](docs/training.md) for supervision and checkpoints.
 
 ## Evaluation
 
