@@ -638,9 +638,33 @@ def sheets(args: argparse.Namespace) -> None:
     print(f"Contact sheets: {root/'review'}")
 
 
+def refine(args: argparse.Namespace) -> None:
+    """Build appearance-only imagev2/ from existing composite pixels.
+
+    No donor reselection, random placement or caption changes.
+    """
+    from .cp_refinement import refine_existing
+    refine_existing(args)
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
+    r = sub.add_parser("refine", help="Replay original Copy-Paste objects with tight HBB blending into imagev2/")
+    r.add_argument("--cp-root", type=Path, required=True,
+                   help="Composite parent directory with images/ and annotations/; no manifest needed")
+    r.add_argument("--real-root", type=Path, required=True,
+                   help="Original DOTA root with train/images and train/annotations")
+    r.add_argument("--out-name", default="imagev2", help="New sibling of images/, never overwrite")
+    r.add_argument("--seed", type=int, default=42,
+                   help="Deterministic recipient identification; no new placements or donor sampling")
+    r.add_argument("--feather", type=float, default=2.0,
+                   help="Boundary feather width in pixels, capped for small boxes")
+    r.add_argument("--max-color-shift", type=float, default=12.0,
+                   help="Maximum per-channel background-matching adjustment")
+    r.add_argument("--min-refine-side", type=float, default=10.0,
+                   help="Preserve old donor crop for objects too small to blend safely")
+    r.set_defaults(func=refine)
     g = sub.add_parser("generate", help="Create multi-object HBB composites, not automatically approved")
     add_input_args(g)
     add_rare_args(g)

@@ -100,3 +100,39 @@ In `configs/gv2_dota_learned.yaml`:
 
 Old phase/ramp settings are rejected rather than silently ignored. Local
 `gv2_*.yaml` files are Git-ignored; pulling this branch cannot edit them.
+
+## Appearance-only Copy-Paste refinement (experimental)
+
+The original Copy-Paste generator and approved dataset remain unchanged. For
+an offline A/B comparison, replay the EXISTING composite objects into their
+original real recipients with a bounding-box-tight crop, conservative RGB
+background matching (per-channel shift <= 12), and a <= 2-pixel alpha feather.
+No new objects, coordinates, scales or captions are generated.
+
+The output is a new sibling `imagev2/` next to `images/`, containing the
+same PNG names. Original `images/`, `annotations/` and `captions.csv`
+remain untouched. Objects under 10 pixels on their shortest side keep the
+original donor pixels to avoid washing out tiny targets. The script refuses
+any pasted bounding-box overlap with an existing or earlier pasted box.
+
+No manifest is required. The tool reconstructs the ORIGINAL recipient by
+matching unchanged image pixels against `real-root/train/images`, then
+requires an exact original annotation prefix and sufficient pixel agreement.
+If those safeguards cannot identify a recipient unambiguously, it stops
+without publishing a partial `imagev2/`. Seed 42 controls only deterministic
+matching probes; the saved composite pixels preserve the exact objects and
+placements regardless of random generator draw order.
+
+```bash
+python -m tools.copy_paste refine \
+  --real-root /home/halox6000/Desktop/dotav15_chips_704 \
+  --cp-root /home/halox6000/Desktop/synthetic_data/dota_copy_paste \
+  --out-name imagev2 --seed 42
+```
+
+The images are staged for inspection and the DINOv3 A/B audit only; the
+training loader still uses `images/` unless deliberately changed later.
+Bounding boxes are HBB annotations, not segmentation masks: this removes
+donor background OUTSIDE the box but cannot perfectly separate object from
+background INSIDE the box. Judge visual quality and real-vs-v2 MMD before
+changing future Copy-Paste generation.
