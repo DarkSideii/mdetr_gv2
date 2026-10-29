@@ -83,9 +83,8 @@ validation losses (including auxiliaries), COCO AP/AP50/AP75/size AP, and final
 Recall@100. Phase 1 still selects `negative_val_loss`. Per-class AP remains in
 separate diagnostic analysis. The optional stage selects AP75 as before.
 
-Real-only training is the default. Synthetic loading/generation and placement
-are unchanged and opt-in. Audit real-versus-composite appearance and blending
-before choosing the Phase 2 synthetic mix. Validation stays real-only; the
+Real-only training is the default. Synthetic generation and loading are opt-in.
+Validation stays real-only; the original `val/` remains the held-out final test. Validation stays real-only; the
 original `val/` remains final test, not a tuning set.
 
 ## Local YAML migration
@@ -101,52 +100,35 @@ In `configs/gv2_dota_learned.yaml`:
 Old phase/ramp settings are rejected rather than silently ignored. Local
 `gv2_*.yaml` files are Git-ignored; pulling this branch cannot edit them.
 
-## Appearance-only Copy-Paste refinement (experimental)
+## Copy-Paste composition
 
-The original Copy-Paste generator and approved dataset remain unchanged. For
-an offline A/B comparison, `refine` replays the EXISTING pasted objects into
-their original real recipients, using a bounding-box-tight crop, conservative
-RGB background matching (per-channel shift capped at 12), a <=2-pixel alpha
-feather, **and** OpenCV Poisson (NORMAL_CLONE) gradient-domain blending.
+`python -m tools.copy_paste generate` uses the existing seeded donor selection,
+resize, safe placement, review and approval workflow. Its output images blend
+only the annotation-aligned object support into recipient pixels:
 
-To avoid washing out satellite targets, Poisson is limited to boxes at least
-24 pixels on their shorter side, and its contribution is capped at 50% of the
-final result. Boxes 10–23 pixels use the original tight RGB/feather method;
-smaller boxes keep the original donor crop without new blending. Since only
-horizontal bounding boxes are available (not segmentation masks), some
-background inside the box remains and the Poisson method can alter object
-appearance. Inspect the results and DINOv3 distance before adopting it.
+- Objects below 10 pixels on their shorter HBB side retain the previous
+  feathered crop, avoiding loss of fine detail.
+- Objects from 10 to 23 pixels use tight HBB pixels, local RGB offset correction
+  (maximum 12 intensity levels per channel) and up to 2 pixels of inward
+  alpha feathering.
+- Objects at least 24 pixels additionally use OpenCV `NORMAL_CLONE` Poisson
+  blending at 50% strength, combined with the feathered result.
 
-The output is a new sibling `imagev2/` next to `images/`, using the SAME PNG
-filenames. Original `images/`, `annotations/` and `captions.csv` remain
-untouched. Overlap between existing and pasted bounding boxes is rejected.
-No manifest is needed. The original recipient is recovered by matching exact
-unchanged pixels and original annotation prefixes. Ambiguous matches abort
-the process; a partial `imagev2/` directory is never published.
+Donor extraction keeps its original safety envelope for scale calculation,
+placement checks and collision avoidance; only the tight object area is
+composited for eligible boxes. Thus existing random sampling and box
+coordinates remain stable when the original seed, source inventory, and
+generation arguments are identical. The generator continues to reject overlap
+of the entire candidate crop with existing boxes and other pastes.
 
-Seed 42 is used only for deterministic recipient-matching probes. Objects,
-donors, placements, scales and captions are replayed, never sampled again.
+The output manifest records the compositor settings. File-name generation
+and all sampling CLI arguments are unchanged. No captions are generated,
+rewritten or altered; ensure the selected objects match the existing verified
+captions before associating captions with newly generated images. Existing
+composites, annotations, captions and approved datasets are not modified
+by changing the generator.
 
-```bash
-source /home/halox6000/mdetrgv2-env/bin/activate
-python -m pip install --no-deps opencv-python-headless==4.10.0.84
-
-cd /home/halox6000/mdetr_gv2
-# If imagev2 already exists, back it up first; this command will not overwrite.
-CP=/home/halox6000/Desktop/synthetic_data/dota_copy_paste
-if [ -d "$CP/imagev2" ]; then mv "$CP/imagev2" "$CP/imagev2_pre_poisson_$(date +%Y%m%d_%H%M%S)"; fi
-
-python -m tools.copy_paste refine \
-  --real-root /home/halox6000/Desktop/dotav15_chips_704 \
-  --cp-root "$CP" --out-name imagev2 \
-  --seed 42 --feather 2 --max-color-shift 12 \
-  --min-refine-side 10 --poisson-strength 0.5 --poisson-min-side 24
-```
-
-For the independent DINOv3 audit, activate the DINOv3 environment and set
-`--cp-root` to `$CP/imagev2`. The audit finds the shared
-`$CP/annotations/` without changing them. Use a NEW `--out` directory
-so original Copy-Paste results remain available for comparison.
-
-This remains experimental; once accepted, integrate the successful
-blending into `generate` and remove the temporary `refine` code.
+The only commands are `generate`, `approve`, and `sheets`. Install the
+project dependencies, including OpenCV, in the MDETR environment. Check
+`python -m tools.copy_paste generate --help` for the standard generation
+arguments.

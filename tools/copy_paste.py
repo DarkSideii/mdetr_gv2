@@ -15,6 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
@@ -26,6 +27,11 @@ from .synthetic_common import (
 )
 
 GENERATOR_VERSION = "multi_hbb_copy_paste_v2"
+TIGHT_MIN_SIDE = 10.0
+POISSON_MIN_SIDE = 24.0
+POISSON_STRENGTH = 0.5
+COLOR_SHIFT_CAP = 12.0
+FEATHER_PIXELS = 2.0
 
 
 def raster_box(box: Box) -> tuple[int, int, int, int]:
@@ -105,6 +111,55 @@ def safe_placement(size: tuple[int, int], rect, boxes: list[Box],
                 or any(intersects(rect, old, gap) for old in previous_crops))
 
 
+def _color_offset(donor: np.ndarray, background: np.ndarray, box: Box) -> np.ndarray:
+    height, width = donor.shape[:2]
+    left, top, right, bottom = raster_box(box)
+    left, top = max(0, left - 7), max(0, top - 7)
+    right, bottom = min(width, right + 7), min(height, bottom + 7)
+    yy, xx = np.ogrid[top:bottom, left:right]
+    dx = np.maximum(np.maximum(box.x0 - xx, xx - box.x1), 0)
+    dy = np.maximum(np.maximum(box.y0 - yy, yy - box.y1), 0)
+    outside = ((xx < box.x0) | (xx > box.x1)
+               | (yy < box.y0) | (yy > box.y1))
+    ring = outside & (np.maximum(dx, dy) <= 7)
+    delta = (donor[top:bottom, left:right].astype(np.int16)
+             - background[top:bottom, left:right].astype(np.int16))
+    changed = ring & (np.max(np.abs(delta), axis=2) >= 5)
+    if changed.sum() < 16:
+        return np.zeros(3, dtype=np.float32)
+    return np.clip(np.median(delta[changed], axis=0),
+                   -COLOR_SHIFT_CAP, COLOR_SHIFT_CAP).astype(np.float32)
+
+
+def _poisson_patch(background: np.ndarray, donor_patch: np.ndarray,
+                   alpha: np.ndarray, left: int, top: int) -> np.ndarray:
+    height, width = background.shape[:2]
+    patch_h, patch_w = donor_patch.shape[:2]
+    x0, y0 = max(0, left - 8), max(0, top - 8)
+    x1, y1 = min(width, left + patch_w + 8), min(height, top + patch_h + 8)
+    target = np.ascontiguousarray(background[y0:y1, x0:x1])
+    source = target.copy()
+    px, py = left - x0, top - y0
+    source[py:py+patch_h, px:px+patch_w] = donor_patch
+    mask = np.zeros(target.shape[:2], dtype=np.uint8)
+    core = np.where(alpha > 0, 255, 0).astype(np.uint8)
+    core[[0, -1], :] = 0
+    core[:, [0, -1]] = 0
+    mask[py:py+patch_h, px:px+patch_w] = core
+    if cv2.countNonZero(mask) < 16:
+        raise ValueError("Poisson mask has insufficient support")
+    x, y, w, h = cv2.boundingRect(mask)
+    center = (x + w // 2, y + h // 2)
+    blended = cv2.seamlessClone(
+        cv2.cvtColor(source, cv2.COLOR_RGB2BGR),
+        cv2.cvtColor(target, cv2.COLOR_RGB2BGR),
+        mask, center, cv2.NORMAL_CLONE,
+    )
+    return cv2.cvtColor(blended, cv2.COLOR_BGR2RGB)[
+        py:py+patch_h, px:px+patch_w
+    ].astype(np.float32)
+
+
 def paste_crop(recipient: Image.Image, existing: list[Box], crop: Image.Image, local: Box,
                x: int, y: int, *, previous_crops: list | None = None, gap: int = 2,
                edge_margin: int = 5) -> tuple[Image.Image, list[Box]]:
@@ -112,19 +167,50 @@ def paste_crop(recipient: Image.Image, existing: list[Box], crop: Image.Image, l
     if not safe_placement(recipient.size, rect, existing, previous_crops or [], gap, edge_margin):
         raise ValueError("out-of-bounds or overlapping crop placement")
     validate_boxes([local], crop.size)
-    yy, xx = np.mgrid[:crop.height, :crop.width]
-    distance = np.minimum.reduce([xx, yy, crop.width-1-xx, crop.height-1-yy]).astype(float)
-    margin = min(local.x0, local.y0, crop.width-1-local.x1, crop.height-1-local.y1)
-    feather = max(1., min(4., margin*.5))
-    alpha = np.clip(distance/feather, 0, 1)
-    left, top, right, bottom = raster_box(local)
-    alpha[top:bottom, left:right] = 1.0  # Never make the donor object transparent.
-    result = recipient.copy()
-    result.paste(crop, (x, y), Image.fromarray((alpha*255).astype(np.uint8)))
+    short_side = min(local.x1-local.x0, local.y1-local.y0)
+    if short_side < TIGHT_MIN_SIDE:
+        yy, xx = np.mgrid[:crop.height, :crop.width]
+        distance = np.minimum.reduce([xx, yy, crop.width-1-xx, crop.height-1-yy]).astype(float)
+        margin = min(local.x0, local.y0, crop.width-1-local.x1, crop.height-1-local.y1)
+        feather = max(1., min(4., margin*.5))
+        alpha = np.clip(distance/feather, 0, 1)
+        left, top, right, bottom = raster_box(local)
+        alpha[top:bottom, left:right] = 1.0
+        result = recipient.copy()
+        result.paste(crop, (x, y), Image.fromarray((alpha*255).astype(np.uint8)))
+    else:
+        background = np.asarray(recipient.convert("RGB"), dtype=np.uint8).copy()
+        donor = np.asarray(crop.convert("RGB"), dtype=np.uint8)
+        left, top, right, bottom = raster_box(local)
+        local_background = background[y:y+crop.height, x:x+crop.width]
+        shift = _color_offset(donor, local_background, local)
+        pixels = np.clip(donor[top:bottom, left:right].astype(np.float32) - shift, 0, 255)
+
+        yy, xx = np.ogrid[top:bottom, left:right]
+        distance = np.minimum.reduce(np.broadcast_arrays(
+            xx-local.x0, local.x1-xx, yy-local.y0, local.y1-yy,
+        ))
+        width = min(FEATHER_PIXELS, max(0.75, short_side/6))
+        alpha = np.clip((distance + 0.5)/width, 0, 1).astype(np.float32)
+        alpha *= ((xx >= local.x0) & (xx <= local.x1)
+                  & (yy >= local.y0) & (yy <= local.y1))
+
+        dest_left, dest_top = x+left, y+top
+        original = background[dest_top:y+bottom, dest_left:x+right].astype(np.float32)
+        blended = pixels*alpha[..., None] + original*(1-alpha[..., None])
+        if short_side >= POISSON_MIN_SIDE:
+            poisson = _poisson_patch(
+                background, np.clip(np.rint(pixels), 0, 255).astype(np.uint8),
+                alpha, dest_left, dest_top,
+            )
+            blended = (1-POISSON_STRENGTH)*blended + POISSON_STRENGTH*poisson
+        background[dest_top:y+bottom, dest_left:x+right] = np.clip(
+            np.rint(blended), 0, 255).astype(np.uint8)
+        result = Image.fromarray(background)
+
     added = replace(local, x0=local.x0+x, y0=local.y0+y, x1=local.x1+x, y1=local.y1+y)
     validate_boxes([added], result.size)
     return result, [*existing, added]
-
 
 def load_regions(path: Path | None) -> dict[str, list[dict]]:
     result: dict[str, list[dict]] = defaultdict(list)
@@ -554,7 +640,14 @@ def generate(args: argparse.Namespace) -> None:
         "maximum_instance_reuse": max(instance_uses.values(), default=0),
     }
     write_json(out / "manifest.json", {"schema": VERSION, "status": "candidates", "annotation_format": "hbb8",
-                                       "generator_version": GENERATOR_VERSION, "source": source,
+                                       "generator_version": GENERATOR_VERSION,
+                                       "compositor": {"mode": "tight_rgb_feather_poisson",
+                                                      "tight_min_side": TIGHT_MIN_SIDE,
+                                                      "poisson_min_side": POISSON_MIN_SIDE,
+                                                      "poisson_strength": POISSON_STRENGTH,
+                                                      "color_shift_cap": COLOR_SHIFT_CAP,
+                                                      "feather_pixels": FEATHER_PIXELS},
+                                       "source": source,
                                        "records": items, "report": report})
     write_review_csv(out, items)
     build_contact_sheets(out, items, classes, args.sheet_size)
@@ -638,37 +731,9 @@ def sheets(args: argparse.Namespace) -> None:
     print(f"Contact sheets: {root/'review'}")
 
 
-def refine(args: argparse.Namespace) -> None:
-    """Build appearance-only imagev2/ from existing composite pixels.
-
-    No donor reselection, random placement or caption changes.
-    """
-    from .cp_refinement import refine_existing
-    refine_existing(args)
-
-
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
-    r = sub.add_parser("refine", help="Replay original Copy-Paste objects with tight HBB blending into imagev2/")
-    r.add_argument("--cp-root", type=Path, required=True,
-                   help="Composite parent directory with images/ and annotations/; no manifest needed")
-    r.add_argument("--real-root", type=Path, required=True,
-                   help="Original DOTA root with train/images and train/annotations")
-    r.add_argument("--out-name", default="imagev2", help="New sibling of images/, never overwrite")
-    r.add_argument("--seed", type=int, default=42,
-                   help="Deterministic recipient identification; no new placements or donor sampling")
-    r.add_argument("--feather", type=float, default=2.0,
-                   help="Boundary feather width in pixels, capped for small boxes")
-    r.add_argument("--max-color-shift", type=float, default=12.0,
-                   help="Maximum per-channel background-matching adjustment")
-    r.add_argument("--min-refine-side", type=float, default=10.0,
-                   help="Preserve old donor crop for objects too small to blend safely")
-    r.add_argument("--poisson-strength", type=float, default=0.5,
-                   help="Poisson contribution [0,0.5] in final blend; 0 disables Poisson")
-    r.add_argument("--poisson-min-side", type=float, default=24.0,
-                   help="Minimum box side for Poisson blending (smaller uses only RGB + feather)")
-    r.set_defaults(func=refine)
     g = sub.add_parser("generate", help="Create multi-object HBB composites, not automatically approved")
     add_input_args(g)
     add_rare_args(g)
