@@ -15,8 +15,11 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageFont
+from PIL.PngImagePlugin import PngInfo
 
 VERSION = "offline_hbb_synthetic_v1"
+CANDIDATE_KEY = "hbb_synthetic"
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp", ".webp"}
 
 
 @dataclass(frozen=True)
@@ -179,42 +182,38 @@ def write_boxes(path: Path, boxes: list[Box], size: tuple[int, int], fmt: str = 
     path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
 
 
-def load_inventory(root: Path, manifest: Path, classes: list[str], fmt: str) -> tuple[list[dict], dict]:
-    """Read MDETR saved split JSON or generic CSV: image,annotation,subset,group.
-
-    All groups (including non-training entries) participate in leakage checks.
-    Only training images are read as augmentation parents. Exact duplicates in a
-    provided validation/test inventory are excluded through their pixel hashes.
-    """
+def load_inventory(root: Path, split_path: Path | None, classes: list[str], fmt: str) -> tuple[list[dict], dict]:
+    """Read a training-only image folder or the training records of a saved split."""
     root = root.expanduser().resolve()
-    manifest = manifest.expanduser().resolve()
-    meta: dict = {}
-    if manifest.suffix.casefold() == ".json":
-        payload = json.loads(manifest.read_text(encoding="utf-8"))
+    if split_path is not None:
+        split_path = split_path.expanduser().resolve()
+        payload = json.loads(split_path.read_text(encoding="utf-8"))
         rows = payload["records"]
         meta = payload.get("metadata", {})
+        input_digest = digest(split_path)
     else:
-        with manifest.open(newline="", encoding="utf-8-sig") as f:
-            rows = list(csv.DictReader(f))
+        rows = _folder_records(root)
+        meta = {}
+        input_digest = json_digest(rows)
     if not rows:
-        raise ValueError("The input manifest is empty.")
-    groups: dict[str, set[str]] = defaultdict(set)
-    seen: set[str] = set()
+        raise ValueError("No input image/annotation pairs found.")
+
+    groups, seen = defaultdict(set), set()
     for row in rows:
-        required = ["image", "annotation", "subset", "group"]
+        required = ("image", "annotation", "subset", "group")
         if any(not row.get(k) for k in required):
-            raise ValueError(f"Manifest needs {','.join(required)} on every row.")
+            raise ValueError("Each split record requires image,annotation,subset,group.")
         subset = row["subset"]
         if subset not in {"train", "val", "test"}:
-            raise ValueError(f"Unknown subset {subset!r}; use train/val/test.")
+            raise ValueError(f"Unknown subset {subset!r}.")
         image = safe_path(root, row["image"])
         safe_path(root, row["annotation"])
         key = str(image).casefold()
         if key in seen:
-            raise ValueError(f"Duplicate manifest image: {row['image']}")
+            raise ValueError(f"Duplicate input image: {row['image']}")
         seen.add(key)
         groups[str(row["group"]).casefold()].add(subset)
-    if any("train" in s and len(s) > 1 for s in groups.values()):
+    if any("train" in subsets and len(subsets) > 1 for subsets in groups.values()):
         raise ValueError("A source group crosses train and validation/test.")
     nontraining_hashes = set()
     for row in rows:
@@ -224,14 +223,15 @@ def load_inventory(root: Path, manifest: Path, classes: list[str], fmt: str) -> 
             if row.get("pixels_sha256") and actual != row["pixels_sha256"]:
                 raise ValueError(f"Non-training image changed since split: {path}")
             nontraining_hashes.add(actual)
+
     records = []
     for row in rows:
         if row["subset"] != "train":
             continue
         image_path = safe_path(root, row["image"])
         annotation_path = safe_path(root, row["annotation"])
-        with Image.open(image_path) as im:
-            size, pixels = im.size, pixel_digest(im)
+        with Image.open(image_path) as image:
+            size, pixels = image.size, pixel_digest(image)
         ah = digest(annotation_path)
         if row.get("pixels_sha256") and row["pixels_sha256"] != pixels:
             raise ValueError(f"Image changed since split: {image_path}")
@@ -245,12 +245,11 @@ def load_inventory(root: Path, manifest: Path, classes: list[str], fmt: str) -> 
                         "pixels_sha256": pixels, "annotation_sha256": ah,
                         "width": size[0], "height": size[1], "boxes": [asdict(b) for b in boxes]})
     if not records:
-        raise ValueError("No train records in manifest.")
-    return records, {"root": str(root), "manifest_sha256": digest(manifest),
+        raise ValueError("No training records in the selected input.")
+    return records, {"root": str(root), "input_sha256": input_digest,
                      "split_fingerprint": meta.get("fingerprint"), "classes": classes,
                      "input_format": fmt, "coordinate_convention": "pixel_center_max_w_minus_1",
                      "nontraining_pixels": sorted(nontraining_hashes)}
-
 
 def boxes_of(record: dict) -> list[Box]:
     return [Box(**b) for b in record["boxes"]]
@@ -288,14 +287,16 @@ def rare_labels(args: argparse.Namespace, stats: list[dict], classes: list[str])
 
 
 def add_input_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--root", required=True, type=Path, help="Real dataset root (read-only).")
-    parser.add_argument("--manifest", required=True, type=Path, help="Saved split JSON or generic inventory CSV.")
+    parser.add_argument("--root", required=True, type=Path,
+                        help="Real dataset or training-only folder (read-only).")
+    parser.add_argument("--split", type=Path,
+                        help="Existing train_val_split.json; selects its training rows.")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--classes", nargs="+")
-    group.add_argument("--classes-file", type=Path, help="One canonical class per line.")
+    group.add_argument("--classes-file", type=Path,
+                       help="One canonical class per line.")
     parser.add_argument("--format", choices=["hbb8", "xyxy"], default="hbb8")
     parser.add_argument("--out", required=True, type=Path)
-
 
 def add_rare_args(parser: argparse.ArgumentParser, required: bool = True) -> None:
     group = parser.add_mutually_exclusive_group(required=required)
@@ -313,13 +314,124 @@ def font(size: int):
 
 def checked_item(root: Path, item: dict, classes: list[str]) -> list[Box]:
     ip, ap = safe_path(root, item["image"]), safe_path(root, item["annotation"])
-    if digest(ip) != item["image_sha256"] or digest(ap) != item["annotation_sha256"]:
+    if ((item.get("image_sha256") and digest(ip) != item["image_sha256"])
+            or digest(ap) != item["annotation_sha256"]):
         raise ValueError(f"Candidate changed after generation/approval: {item['id']}")
-    with Image.open(ip) as im:
-        size = im.size
-        if size != (item["width"], item["height"]) or pixel_digest(im) != item["pixels_sha256"]:
+    with Image.open(ip) as image:
+        size = image.size
+        if size != (item["width"], item["height"]) or pixel_digest(image) != item["pixels_sha256"]:
             raise ValueError(f"Image metadata mismatch: {item['id']}")
     boxes = read_boxes(ap, classes, size, "hbb8")
     if sorted({b.label for b in boxes}) != item["classes_present"]:
         raise ValueError(f"Class inventory mismatch: {item['id']}")
     return boxes
+
+def _folder_records(root: Path) -> list[dict]:
+    if any((root / name).is_dir() or (root / "images" / name).is_dir()
+           for name in ("train", "val", "test")):
+        raise ValueError("Use --split with the existing train_val_split.json for a full dataset, "
+                         "or --root pointing to a training-only images/ and annotations/ folder.")
+    images = root / "images"
+    directories = [root / name for name in ("annotations", "labels") if (root / name).is_dir()]
+    if not images.is_dir() or len(directories) != 1:
+        raise ValueError(f"Expected images/ and one annotations/ or labels/ directory in {root}")
+    labels, image_keys = {}, set()
+    for path in sorted(directories[0].rglob("*")):
+        if path.is_file() and path.suffix.casefold() == ".txt":
+            key = path.relative_to(directories[0]).with_suffix("").as_posix().casefold()
+            if key in labels:
+                raise ValueError(f"Duplicate annotation: {path}")
+            labels[key] = path
+    rows = []
+    for image in sorted(images.rglob("*")):
+        if not image.is_file() or image.suffix.casefold() not in IMAGE_EXTENSIONS:
+            continue
+        key = image.relative_to(images).with_suffix("").as_posix().casefold()
+        if key in image_keys or key not in labels:
+            raise ValueError(f"Duplicate image or missing annotation: {image}")
+        image_keys.add(key)
+        stem = image.stem.casefold()
+        match = re.fullmatch(
+            r"(.+)__[0-9a-f]{8,40}__x\d+_y\d+|(.+)__\d+(?:\.\d+)?__\d+___\d+|((?:p\d+|[tv]_\d+))_\d+",
+            stem,
+        )
+        group = next((v for v in match.groups() if v is not None), stem) if match else stem
+        rows.append({"image": image.relative_to(root).as_posix(),
+                     "annotation": labels[key].relative_to(root).as_posix(),
+                     "subset": "train", "group": group})
+    if image_keys != labels.keys():
+        raise ValueError(f"Some annotations in {directories[0]} have no matching image.")
+    return rows
+
+
+def save_candidate(path: Path, image: Image.Image, item: dict, source: dict) -> None:
+    metadata = PngInfo()
+    provenance = {key: value for key, value in source.items()
+                  if key != "nontraining_pixels"}
+    metadata.add_itxt(CANDIDATE_KEY, json.dumps(
+        {"schema": VERSION, "source": provenance, "record": item},
+        ensure_ascii=False,
+    ), zip=True)
+    image.convert("RGB").save(path, pnginfo=metadata)
+
+
+def load_candidates(root: Path) -> tuple[list[dict], dict]:
+    records, pending, source = [], [], None
+    images = root / "images"
+    if not images.is_dir():
+        raise FileNotFoundError(f"Missing image directory: {images}")
+    for path in sorted(images.rglob("*")):
+        if not path.is_file() or path.suffix.casefold() not in IMAGE_EXTENSIONS:
+            continue
+        with Image.open(path) as image:
+            raw = image.info.get(CANDIDATE_KEY)
+        if not raw:
+            pending.append(path)
+            continue
+        payload = json.loads(raw)
+        if payload.get("schema") != VERSION:
+            raise ValueError(f"Unsupported candidate schema in {path}")
+        if source is not None and source != payload["source"]:
+            raise ValueError("Candidates use different training sources or classes.")
+        source = payload["source"]
+        record = payload["record"]
+        if safe_path(root, record["image"]) != path.resolve():
+            raise ValueError(f"Candidate filename differs from its saved record: {path}")
+        records.append(record)
+
+    if pending:
+        pairs, labels = [], set()
+        for path in pending:
+            annotation = root / "annotations" / path.relative_to(images).with_suffix(".txt")
+            for text in annotation.read_text(encoding="utf-8-sig").splitlines():
+                line = text.strip()
+                if not line or line.startswith("#") or line.casefold().startswith(("imagesource", "gsd")):
+                    continue
+                tail = line.replace(",", " ").split()[8:]
+                if len(tail) > 1 and re.fullmatch(r"\d+", tail[-1]):
+                    tail = tail[:-1]
+                if not tail:
+                    raise ValueError(f"Missing class label in {annotation}")
+                labels.add(" ".join(tail))
+            pairs.append((path, annotation))
+        classes = source["classes"] if source else sorted({normalized_label(v) for v in labels})
+        for path, annotation in pairs:
+            with Image.open(path) as image:
+                size, pixels = image.size, pixel_digest(image)
+            boxes = read_boxes(annotation, classes, size)
+            records.append({"id": path.stem, "kind": "image_pair",
+                            "image": path.relative_to(root).as_posix(),
+                            "annotation": annotation.relative_to(root).as_posix(),
+                            "width": size[0], "height": size[1],
+                            "pixels_sha256": pixels, "image_sha256": digest(path),
+                            "annotation_sha256": digest(annotation),
+                            "pasted_indices": [],
+                            "classes_present": sorted({box.label for box in boxes})})
+        if source is None:
+            source = {"root": str(root), "classes": classes}
+        print(f"{len(pending)} candidate images lack donor records; checking image/box consistency only.")
+    if not records:
+        raise ValueError(f"No candidate images found in {images}")
+    if len({row["id"].casefold() for row in records}) != len(records):
+        raise ValueError("Candidate IDs must be unique.")
+    return sorted(records, key=lambda row: row["image"]), source

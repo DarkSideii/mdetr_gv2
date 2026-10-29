@@ -106,7 +106,7 @@ probes. Diagnostic caches contain final decoder predictions only.
 ## Tests
 
 ```bash
-python -m pytest -q tests/test_training_plan.py tests/test_model_smoke.py tests/test_learned_queries.py
+python -m pytest -q tests/test_model_smoke.py tests/test_learned_queries.py
 python -m pytest -q
 ```
 

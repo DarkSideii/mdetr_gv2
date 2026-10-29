@@ -1,11 +1,8 @@
 #!/usr/bin/env python3
-"""Draw validated chip-local horizontal boxes and labels for annotation review. Discover image-
-label pairs from a manifest or supported folder layouts.
-"""
+"""Draw labelled horizontal bounding boxes from image/annotation pairs."""
 from __future__ import annotations
 
 import argparse
-import csv
 import hashlib
 import math
 import shutil
@@ -55,27 +52,8 @@ class OverlayBox:
 class Pair:
     image: Path
     annotation: Path
-    split: str
 
 
-def infer_split(path: Path, root: Path) -> str:
-    try:
-        parts = [p.casefold() for p in path.relative_to(root).parts]
-    except ValueError:
-        parts = [p.casefold() for p in path.parts]
-    aliases = {
-        "train": "train",
-        "training": "train",
-        "val": "val",
-        "valid": "val",
-        "validation": "val",
-        "test": "test",
-        "testing": "test",
-    }
-    for part in parts:
-        if part in aliases:
-            return aliases[part]
-    return "unsplit"
 
 
 def is_under(path: Path, possible_parent: Path) -> bool:
@@ -86,65 +64,75 @@ def is_under(path: Path, possible_parent: Path) -> bool:
         return False
 
 
-def pair_from_manifest(root: Path, manifest: Path) -> List[Pair]:
-    pairs: List[Pair] = []
-    with manifest.open("r", encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f)
-        required = {"image", "annotation"}
-        if not required.issubset(reader.fieldnames or []):
-            raise ValueError(
-                f"{manifest} is missing required columns: {', '.join(sorted(required))}"
-            )
-        for row in reader:
-            image_text = (row.get("image") or "").strip()
-            ann_text = (row.get("annotation") or "").strip()
-            if not image_text or not ann_text:
-                continue
-            image = root / image_text
-            annotation = root / ann_text
-            split = (row.get("split") or infer_split(image, root)).strip().casefold()
-            pairs.append(Pair(image=image, annotation=annotation, split=split or "unsplit"))
+
+
+def _index(directory: Path, extensions: set[str]) -> dict[str, Path]:
+    if not directory.is_dir():
+        raise FileNotFoundError(f"Directory does not exist: {directory}")
+    indexed = {}
+    for path in sorted(directory.rglob("*")):
+        if not path.is_file() or path.suffix.casefold() not in extensions:
+            continue
+        key = path.relative_to(directory).with_suffix("").as_posix().casefold()
+        if key in indexed:
+            raise ValueError(f"Duplicate input: {indexed[key]} and {path}")
+        indexed[key] = path
+    return indexed
+
+
+def pair_directories(images: Path, annotations: Path) -> List[Pair]:
+    images, annotations = images.resolve(), annotations.resolve()
+    image_files = _index(images, IMAGE_EXTENSIONS)
+    label_files = _index(annotations, {".txt"})
+    by_stem = defaultdict(list)
+    for name, path in label_files.items():
+        by_stem[Path(name).name].append(path)
+
+    pairs, missing, used = [], [], set()
+    for name, image in image_files.items():
+        label = label_files.get(name)
+        if label is None:
+            choices = by_stem.get(Path(name).name, [])
+            if len(choices) > 1:
+                raise ValueError(f"Ambiguous annotation for {image}")
+            label = choices[0] if choices else None
+        if label is None:
+            missing.append(image.name)
+            continue
+        if label in used:
+            raise ValueError(f"More than one image matches {label}")
+        used.add(label)
+        pairs.append(Pair(image, label))
+    if missing:
+        raise ValueError(f"Missing annotations for {len(missing)} images: {missing[:5]}")
+    if not pairs:
+        raise ValueError(f"No image/annotation pairs found in {images}")
     return pairs
 
 
 def discover_pairs(root: Path, output_dir: Path) -> List[Pair]:
-    """Discover chip image/label pairs if manifest.csv is absent."""
+    if root.name.casefold() == "images":
+        root = root.parent
+    if (root / "images").is_dir():
+        directories = [root]
+    else:
+        directories = [root / name for name in ("train", "val", "test")
+                       if (root / name / "images").is_dir()]
+    if not directories:
+        raise ValueError(f"Missing images/ under {root}")
 
-    image_index: Dict[Tuple[str, str], List[Path]] = defaultdict(list)
-    annotations: List[Path] = []
-
-    for path in root.rglob("*"):
-        if not path.is_file() or is_under(path, output_dir):
-            continue
-        suffix = path.suffix.casefold()
-        parent_parts = {p.casefold() for p in path.parts}
-        split = infer_split(path, root)
-
-        if suffix in IMAGE_EXTENSIONS and "images" in parent_parts:
-            image_index[(split, path.stem.casefold())].append(path)
-        elif suffix == ".txt" and ({"labels", "annotations"} & parent_parts):
-            annotations.append(path)
-
-    pairs: List[Pair] = []
-    for annotation in sorted(annotations):
-        split = infer_split(annotation, root)
-        candidates = image_index.get((split, annotation.stem.casefold()), [])
-        if not candidates:
-            # Last-resort stem match if the split could not be inferred.
-            candidates = [
-                p
-                for (candidate_split, stem), paths in image_index.items()
-                if stem == annotation.stem.casefold()
-                for p in paths
-            ]
-        if not candidates:
-            continue
-        # Prefer the closest path deterministically when duplicate stems exist.
-        candidates = sorted(candidates, key=lambda p: (len(p.parts), p.as_posix()))
-        pairs.append(Pair(candidates[0], annotation, split))
-
+    pairs = []
+    for directory in directories:
+        images = directory / "images"
+        labels = [directory / name for name in ("annotations", "labels")
+                  if (directory / name).is_dir()]
+        if len(labels) != 1:
+            raise ValueError(f"Expected one annotations/ or labels/ directory under {directory}")
+        if any(is_under(output_dir, path) or is_under(path, output_dir)
+               for path in (images, labels[0])):
+            raise ValueError("Overlay directory must be separate from source images and annotations")
+        pairs.extend(pair_directories(images, labels[0]))
     return pairs
-
 
 def parse_dota_hbb(
     path: Path,
@@ -349,272 +337,94 @@ def draw_box(
 
 
 def output_path_for(pair: Pair, output_dir: Path) -> Path:
-    split = pair.split if pair.split else "unsplit"
-    return output_dir / split / f"{pair.image.stem}.png"
-
+    return output_dir / f"{pair.image.stem}.png"
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Draw chip-local HBB labels/coordinates produced by chips.py. "
-            "Uses manifest.csv when available and supports train/val layouts."
-        )
-    )
-    parser.add_argument(
-        "--dataset-location",
-        "--dataset-dir",
-        dest="dataset_dir",
-        required=True,
-        type=Path,
-        help="Root of the chipped dataset produced by chips.py.",
-    )
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        default=None,
-        help="Overlay output directory. Default: <dataset-location>/overlays.",
-    )
-    parser.add_argument(
-        "--show-coordinates",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Show [xmin,ymin,xmax,ymax] beside each class label. Default: enabled.",
-    )
-    parser.add_argument(
-        "--strict-classes",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Only accept classes from the configured dataset ontologies. Default: enabled.",
-    )
+    parser = argparse.ArgumentParser(description="Draw labelled horizontal bounding boxes.")
+    parser.add_argument("--dataset-location", "--dataset-dir", dest="dataset_dir", type=Path)
+    parser.add_argument("--image-dir", type=Path)
+    parser.add_argument("--annotation-dir", type=Path)
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--show-coordinates", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--strict-classes", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--font-size", type=int, default=14)
     parser.add_argument("--line-width", type=int, default=2)
-    parser.add_argument(
-        "--min-box-side",
-        type=float,
-        default=2.0,
-        help="Overlay-time sanity check; should match chips.py default. Default: 2 px.",
-    )
-    parser.add_argument(
-        "--min-box-area",
-        type=float,
-        default=4.0,
-        help="Overlay-time sanity check; should match chips.py default. Default: 4 px^2.",
-    )
-    parser.add_argument("--limit", type=int, default=None)
-    parser.add_argument(
-        "--overwrite",
-        action="store_true",
-        help="Delete an existing non-empty overlay directory before writing.",
-    )
+    parser.add_argument("--min-box-side", type=float, default=2.0)
+    parser.add_argument("--min-box-area", type=float, default=4.0)
+    parser.add_argument("--limit", type=int)
+    parser.add_argument("--overwrite", action="store_true")
     return parser
 
-
 def main() -> int:
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
+    if bool(args.image_dir) != bool(args.annotation_dir):
+        parser.error("Provide --image-dir and --annotation-dir together")
+    if not args.dataset_dir and not args.image_dir:
+        parser.error("Provide --dataset-location or --image-dir with --annotation-dir")
+    if args.font_size < 6 or args.line_width < 1:
+        parser.error("font-size must be at least 6 and line-width at least 1")
+    if (any(not math.isfinite(x) or x <= 0 for x in (args.min_box_side, args.min_box_area))
+            or args.limit is not None and args.limit < 1):
+        parser.error("Box thresholds and limit must be positive")
 
-    root = args.dataset_dir.expanduser().resolve()
-    if not root.is_dir():
-        raise SystemExit(f"Dataset directory does not exist: {root}")
-    if args.font_size < 6:
-        raise SystemExit("--font-size must be at least 6")
-    if args.line_width < 1:
-        raise SystemExit("--line-width must be at least 1")
-    if args.min_box_side <= 0 or args.min_box_area <= 0:
-        raise SystemExit("box thresholds must be positive")
-    if args.limit is not None and args.limit < 1:
-        raise SystemExit("--limit must be at least 1")
+    root = (args.dataset_dir or args.image_dir.parent).expanduser().resolve()
+    output = (args.output_dir or root / "overlays").expanduser().resolve()
+    if not root.is_dir() or output == root or is_under(root, output):
+        parser.error("Invalid dataset or output directory")
+    try:
+        if args.image_dir:
+            images = args.image_dir.expanduser().resolve()
+            annotations = args.annotation_dir.expanduser().resolve()
+            if any(is_under(output, p) or is_under(p, output) for p in (images, annotations)):
+                raise ValueError("Overlay directory must be separate from source images and annotations")
+            pairs = pair_directories(images, annotations)
+        else:
+            pairs = discover_pairs(root, output)
+        if any(is_under(pair.image, output) or is_under(pair.annotation, output) for pair in pairs):
+            raise ValueError("Overlay directory cannot contain input files")
+        if args.limit is not None:
+            pairs = pairs[:args.limit]
+        targets = [output_path_for(pair, output) for pair in pairs]
+        if len({str(path).casefold() for path in targets}) != len(targets):
+            raise ValueError("Duplicate overlay filenames; use --image-dir for one dataset split")
+        if output.exists() and any(output.iterdir()) and not args.overwrite:
+            raise ValueError(f"Output directory is not empty: {output}. Use --overwrite")
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
 
-    output_dir = (
-        args.output_dir.expanduser().resolve()
-        if args.output_dir is not None
-        else root / "overlays"
-    )
-
-    if output_dir == root:
-        raise SystemExit("--output-dir cannot be the dataset root")
-    if output_dir.exists() and any(output_dir.iterdir()):
-        if not args.overwrite:
-            raise SystemExit(
-                f"Output directory is not empty: {output_dir}\n"
-                "Use --overwrite or choose another --output-dir."
-            )
-        shutil.rmtree(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    manifest = root / "manifest.csv"
-    if manifest.is_file():
-        try:
-            pairs = pair_from_manifest(root, manifest)
-        except (OSError, ValueError) as exc:
-            raise SystemExit(f"Could not read {manifest}: {exc}") from exc
-        source = "manifest.csv"
-    else:
-        pairs = discover_pairs(root, output_dir)
-        source = "recursive discovery"
-
-    pairs = [p for p in pairs if not is_under(p.image, output_dir)]
-    if args.limit is not None:
-        pairs = pairs[: args.limit]
-    if not pairs:
-        raise SystemExit(
-            "No image/label pairs found. Expected chips.py manifest.csv or matching "
-            "images + labels/annotations directories."
-        )
-
-    issue_path = output_dir / "invalid_overlay_annotations.csv"
-    overlay_manifest_path = output_dir / "overlay_manifest.csv"
-
-    counters: Counter = Counter()
-    class_counts: Counter = Counter()
+    if output.exists() and args.overwrite:
+        shutil.rmtree(output)
+    output.mkdir(parents=True, exist_ok=True)
+    counters, issues = Counter(), Counter()
     font = load_font(args.font_size)
-
-    issue_fields = ["image", "annotation", "line", "reason", "details"]
-    manifest_fields = ["image", "annotation", "overlay", "split", "object_count", "classes"]
-
-    with issue_path.open("w", encoding="utf-8", newline="") as issue_file, overlay_manifest_path.open(
-        "w", encoding="utf-8", newline=""
-    ) as manifest_file:
-        issue_writer = csv.DictWriter(issue_file, fieldnames=issue_fields)
-        overlay_writer = csv.DictWriter(manifest_file, fieldnames=manifest_fields)
-        issue_writer.writeheader()
-        overlay_writer.writeheader()
-
-        for pair in tqdm(pairs, desc="creating overlays"):
-            if not pair.image.is_file():
-                counters["missing_images"] += 1
-                issue_writer.writerow(
-                    {
-                        "image": str(pair.image),
-                        "annotation": str(pair.annotation),
-                        "line": "",
-                        "reason": "missing_image",
-                        "details": "",
-                    }
-                )
-                continue
-            if not pair.annotation.is_file():
-                counters["missing_annotations"] += 1
-                issue_writer.writerow(
-                    {
-                        "image": str(pair.image),
-                        "annotation": str(pair.annotation),
-                        "line": "",
-                        "reason": "missing_annotation",
-                        "details": "",
-                    }
-                )
-                continue
-
-            try:
-                with Image.open(pair.image) as opened:
-                    image = opened.convert("RGB")
-            except (OSError, UnidentifiedImageError) as exc:
-                counters["bad_images"] += 1
-                issue_writer.writerow(
-                    {
-                        "image": str(pair.image),
-                        "annotation": str(pair.annotation),
-                        "line": "",
-                        "reason": "image_read_error",
-                        "details": str(exc),
-                    }
-                )
-                continue
-
-            try:
-                boxes, issues = parse_dota_hbb(
-                    pair.annotation,
-                    image.width,
-                    image.height,
-                    args.min_box_side,
-                    args.min_box_area,
-                    args.strict_classes,
-                )
-            except OSError as exc:
-                counters["annotation_read_errors"] += 1
-                issue_writer.writerow(
-                    {
-                        "image": str(pair.image),
-                        "annotation": str(pair.annotation),
-                        "line": "",
-                        "reason": "annotation_read_error",
-                        "details": str(exc),
-                    }
-                )
-                continue
-
-            for issue in issues:
-                counters[f"issue:{issue['reason']}"] += 1
-                issue_writer.writerow(
-                    {
-                        "image": str(pair.image),
-                        "annotation": str(pair.annotation),
-                        **issue,
-                    }
-                )
-
-            if not boxes:
-                counters["images_without_valid_boxes"] += 1
-                continue
-
-            draw = ImageDraw.Draw(image)
-            for box in boxes:
-                draw_box(
-                    draw,
-                    box,
-                    font=font,
-                    line_width=args.line_width,
-                    show_coordinates=args.show_coordinates,
-                )
-                class_counts[box.label] += 1
-
-            out_path = output_path_for(pair, output_dir)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            image.save(out_path, format="PNG", compress_level=3)
-
-            counters["overlays_written"] += 1
-            counters["boxes_drawn"] += len(boxes)
-            per_image = Counter(box.label for box in boxes)
-
-            try:
-                image_rel = pair.image.relative_to(root).as_posix()
-            except ValueError:
-                image_rel = str(pair.image)
-            try:
-                ann_rel = pair.annotation.relative_to(root).as_posix()
-            except ValueError:
-                ann_rel = str(pair.annotation)
-
-            overlay_writer.writerow(
-                {
-                    "image": image_rel,
-                    "annotation": ann_rel,
-                    "overlay": out_path.relative_to(output_dir).as_posix(),
-                    "split": pair.split,
-                    "object_count": len(boxes),
-                    "classes": "|".join(sorted(per_image)),
-                }
+    for pair in tqdm(pairs, desc="creating overlays"):
+        try:
+            with Image.open(pair.image) as image:
+                canvas = image.convert("RGB")
+            boxes, problems = parse_dota_hbb(
+                pair.annotation, canvas.width, canvas.height,
+                args.min_box_side, args.min_box_area, args.strict_classes,
             )
-
-    print("\nDone")
-    print(f"Pair source: {source}")
-    print(f"Pairs considered: {len(pairs)}")
-    print(f"Overlays written: {counters['overlays_written']}")
-    print(f"Boxes drawn: {counters['boxes_drawn']}")
-    print(f"Overlay directory: {output_dir}")
-    print(f"Overlay manifest: {overlay_manifest_path}")
-    print(f"Validation log: {issue_path}")
-
-    if class_counts:
-        print("Classes drawn:")
-        for label, count in sorted(class_counts.items(), key=lambda item: (-item[1], item[0])):
-            print(f"  {label}: {count}")
-
-    if counters["overlays_written"] == 0:
-        print("ERROR: no overlays were written.", file=sys.stderr)
-        return 2
-    return 0
-
+        except (OSError, ValueError, UnidentifiedImageError) as exc:
+            issues["read_error"] += 1
+            if issues["read_error"] <= 3:
+                print(f"Skipping {pair.image.name}: {exc}")
+            continue
+        issues.update(item["reason"] for item in problems)
+        if not boxes:
+            issues["no_valid_boxes"] += 1
+            continue
+        draw = ImageDraw.Draw(canvas)
+        for box in boxes:
+            draw_box(draw, box, font, args.line_width, args.show_coordinates)
+        canvas.save(output_path_for(pair, output), format="PNG", compress_level=3)
+        counters["images"] += 1
+        counters["boxes"] += len(boxes)
+    print(f"Overlays: {counters['images']} images, {counters['boxes']} boxes -> {output}")
+    if issues:
+        print("Skipped or invalid annotations:", dict(issues))
+    return 0 if counters["images"] else 2
 
 if __name__ == "__main__":
     raise SystemExit(main())

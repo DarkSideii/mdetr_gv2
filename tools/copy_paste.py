@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import json
 import math
 import shutil
 import sys
@@ -21,10 +20,10 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 from .synthetic_common import (
-    VERSION, Box, add_input_args, add_rare_args, boxes_of, checked_item,
+    Box, add_input_args, add_rare_args, boxes_of, checked_item,
     count_classes, create_output, digest, font, get_classes, json_digest,
-    load_inventory, normalized_label, parent_of, pixel_digest, rare_labels,
-    read_boxes, safe_path, validate_boxes, write_boxes, write_json,
+    load_candidates, load_inventory, normalized_label, parent_of, pixel_digest, rare_labels,
+    read_boxes, safe_path, save_candidate, validate_boxes, write_boxes,
 )
 
 GENERATOR_VERSION = "multi_hbb_copy_paste_v2"
@@ -371,21 +370,31 @@ def validate_copy_paste_item(item: dict, boxes: list[Box],
         patches.append(rect)
 
 
-def _save_candidate(out: Path, image: Image.Image, boxes: list[Box], item: dict, classes: list[str]) -> dict:
-    """Save clean pixels + labels only; do not create individual review JPEGs."""
-    item = {**item, "width": image.width, "height": image.height}
+def _save_candidate(
+    out: Path, image: Image.Image, boxes: list[Box], item: dict,
+    classes: list[str], source: dict,
+) -> dict:
+    item = {**item, "width": image.width, "height": image.height,
+            "compositor": {"mode": "tight_rgb_feather_poisson",
+                           "tight_min_side": TIGHT_MIN_SIDE,
+                           "poisson_min_side": POISSON_MIN_SIDE,
+                           "poisson_strength": POISSON_STRENGTH,
+                           "color_shift_cap": COLOR_SHIFT_CAP,
+                           "feather_pixels": FEATHER_PIXELS}}
     validate_copy_paste_item(item, boxes)
-    ip = out / "images" / f"{item['id']}.png"
-    ap = out / "annotations" / f"{item['id']}.txt"
-    ip.parent.mkdir(parents=True, exist_ok=True)
-    image.convert("RGB").save(ip)
-    write_boxes(ap, boxes, image.size, "hbb8")
-    if not _same_boxes(boxes, read_boxes(ap, classes, image.size, "hbb8")):
+    image_path = out / "images" / f"{item['id']}.png"
+    annotation_path = out / "annotations" / f"{item['id']}.txt"
+    image_path.parent.mkdir(parents=True, exist_ok=True)
+    write_boxes(annotation_path, boxes, image.size, "hbb8")
+    if not _same_boxes(boxes, read_boxes(annotation_path, classes, image.size, "hbb8")):
         raise ValueError("Annotation round-trip failed")
-    return {**item, "image": ip.relative_to(out).as_posix(), "annotation": ap.relative_to(out).as_posix(),
-            "image_sha256": digest(ip), "pixels_sha256": pixel_digest(image),
-            "annotation_sha256": digest(ap), "classes_present": sorted({b.label for b in boxes})}
-
+    record = {**item, "image": image_path.relative_to(out).as_posix(),
+              "annotation": annotation_path.relative_to(out).as_posix(),
+              "pixels_sha256": pixel_digest(image),
+              "annotation_sha256": digest(annotation_path),
+              "classes_present": sorted({b.label for b in boxes})}
+    save_candidate(image_path, image, record, source)
+    return {**record, "image_sha256": digest(image_path)}
 
 def write_review_csv(out: Path, items: list[dict]) -> None:
     with (out / "review.csv").open("w", newline="", encoding="utf-8") as f:
@@ -461,7 +470,7 @@ def _validate_args(args: argparse.Namespace) -> None:
 def generate(args: argparse.Namespace) -> None:
     _validate_args(args)
     classes = get_classes(args)
-    records, source = load_inventory(args.root, args.manifest, classes, args.format)
+    records, source = load_inventory(args.root, args.split, classes, args.format)
     rare = rare_labels(args, count_classes(records, classes), classes)
     if not rare:
         raise ValueError("No present classes meet the threshold; inspect the audit or use --rare-classes")
@@ -497,18 +506,18 @@ def generate(args: argparse.Namespace) -> None:
     print("Eligible donor instances:", dict(Counter(d[3].label for d in bank)), flush=True)
     regions = load_regions(args.placement_regions)
     options = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()
-               if k not in {"func", "out", "root", "manifest", "classes_file"}}
+               if k not in {"func", "out", "root", "split", "classes_file"}}
     if args.placement_regions:
         options["placement_regions_sha256"] = digest(args.placement_regions)
     options["generator_version"] = GENERATOR_VERSION
-    prefix = "cp2_" + json_digest([source["manifest_sha256"], source["classes"], options])[:10]
+    prefix = "cp2_" + json_digest([source["input_sha256"], source["classes"], options])[:10]
     out = create_output(args.out, [args.root])
     used_pairs: set[tuple[str, str]] = set()
     donor_uses, instance_uses, recipient_uses, group_uses = Counter(), Counter(), Counter(), Counter()
     added_classes: Counter = Counter()
     seen_pixels = {r["pixels_sha256"] for r in records} | set(source["nontraining_pixels"])
     items: list[dict] = []
-    attempts, interrupted = 0, False
+    attempts = 0
     try:
         for attempts in range(1, args.max_attempts+1):
             if len(items) >= args.count:
@@ -610,7 +619,7 @@ def generate(args: argparse.Namespace) -> None:
                 "requested_objects": desired,
                 "geometry": {"gap": args.gap, "edge_margin": args.edge_margin},
             }
-            item = _save_candidate(out, image, boxes, item, classes)
+            item = _save_candidate(out, image, boxes, item, classes, source)
             validate_copy_paste_item(item, boxes, [all_boxes[ri], *[all_boxes[i] for i, _, _ in selected]])
             items.append(item)
             seen_pixels.add(pixels)
@@ -626,59 +635,33 @@ def generate(args: argparse.Namespace) -> None:
             if len(items) == 1 or len(items) % 25 == 0:
                 print(f"Saved {len(items)}/{args.count} composites; {sum(instance_uses.values())} added objects", flush=True)
     except KeyboardInterrupt:
-        interrupted = True
         print("Interrupted: retaining completed candidates and their review files.", flush=True)
-    report = {
-        "requested": args.count, "created": len(items), "attempts": attempts, "interrupted": interrupted,
-        "rare_classes": sorted(rare), "eligible_donor_instances": dict(Counter(d[3].label for d in bank)),
-        "rejections": dict(rejected), "options": options,
-        "objects_per_composite": dict(Counter(str(len(r["pastes"])) for r in items)),
-        "added_instance_counts": dict(added_classes),
-        "parent_draws": len(items)+sum(instance_uses.values()),
-        "unique_parent_images": len(set(donor_uses) | set(recipient_uses)),
-        "unique_donor_instances": len(instance_uses),
-        "unique_source_groups": len(group_uses),
-        "maximum_instance_reuse": max(instance_uses.values(), default=0),
-    }
-    write_json(out / "manifest.json", {"schema": VERSION, "status": "candidates", "annotation_format": "hbb8",
-                                       "generator_version": GENERATOR_VERSION,
-                                       "compositor": {"mode": "tight_rgb_feather_poisson",
-                                                      "tight_min_side": TIGHT_MIN_SIDE,
-                                                      "poisson_min_side": POISSON_MIN_SIDE,
-                                                      "poisson_strength": POISSON_STRENGTH,
-                                                      "color_shift_cap": COLOR_SHIFT_CAP,
-                                                      "feather_pixels": FEATHER_PIXELS},
-                                       "source": source,
-                                       "records": items, "report": report})
     write_review_csv(out, items)
     build_contact_sheets(out, items, classes, args.sheet_size)
     print(f"Saved {len(items)} composites to {out}.\nReview: {out/'review'}\nDecisions: {out/'review.csv'}")
-    print("Added instances:", report["added_instance_counts"])
-    print("Objects/composite:", report["objects_per_composite"])
+    print("Added instances:", dict(added_classes))
+    print("Objects/composite:", dict(Counter(str(len(r["pastes"])) for r in items)))
     if len(items) < args.count:
         print(f"Shortfall: {len(items)}/{args.count}; safety constraints were NOT relaxed.")
 
 
 def approve(args: argparse.Namespace) -> None:
-    """Combine accepted legacy/new Copy-Paste and oversampled files, unchanged."""
-    source, selected, evidence, protected = None, [], [], []
+    source, selected, protected = None, [], []
     seen_ids, seen_pixels = set(), set()
     for directory in args.candidates:
         directory = directory.expanduser().resolve()
-        manifest = json.loads((directory/"manifest.json").read_text(encoding="utf-8"))
-        if manifest.get("schema") != VERSION or manifest.get("status") != "candidates":
-            raise ValueError(f"Not a candidate dataset: {directory}")
+        records, candidate_source = load_candidates(directory)
         if source is None:
-            source = manifest["source"]
-        elif source != manifest["source"]:
+            source = candidate_source
+        elif source != candidate_source:
             raise ValueError("Candidate batches must use the same classes and real input split")
         protected.extend([directory, Path(source["root"])])
-        with (directory/"review.csv").open(newline="", encoding="utf-8-sig") as f:
-            reader = csv.DictReader(f)
+        with (directory / "review.csv").open(newline="", encoding="utf-8-sig") as handle:
+            reader = csv.DictReader(handle)
             if reader.fieldnames != ["id", "decision", "notes"]:
                 raise ValueError("review.csv header must be id,decision,notes")
             reviews = list(reader)
-        available = {r["id"] for r in manifest["records"]}
+        available = {record["id"] for record in records}
         by_id = {}
         for row in reviews:
             if row["id"] in by_id or row["id"] not in available:
@@ -687,50 +670,34 @@ def approve(args: argparse.Namespace) -> None:
             if decision not in {"", "accept", "reject"}:
                 raise ValueError("Review decision must be accept, reject, or blank")
             by_id[row["id"]] = decision
-        for item in manifest["records"]:
+        for item in records:
             if by_id.get(item["id"]) != "accept":
                 continue
             boxes = checked_item(directory, item, source["classes"])
             if item.get("kind") == "copy_paste":
                 validate_copy_paste_item(item, boxes)
-            elif item.get("kind") != "oversample":
+            elif item.get("kind") not in {"oversample", "image_pair"}:
                 raise ValueError("Unknown candidate kind")
             if item["id"] in seen_ids or item["pixels_sha256"] in seen_pixels:
                 raise ValueError(f"Duplicate approved candidate: {item['id']}")
             seen_ids.add(item["id"])
             seen_pixels.add(item["pixels_sha256"])
             selected.append((directory, item))
-        evidence.append({"candidate_manifest_sha256": json_digest(manifest), "reviews": reviews})
     if not selected:
         raise ValueError("No explicitly accepted candidates; edit review.csv first")
     out = create_output(args.out, protected)
-    approved = []
     for directory, item in selected:
-        for key in ("image", "annotation"):
-            destination = safe_path(out, item[key])
+        for name in ("image", "annotation"):
+            destination = safe_path(out, item[name])
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(safe_path(directory, item[key]), destination)
-        approved.append({k: v for k, v in item.items() if k != "detail"} | {"approved": True})
-    write_json(out/"manifest.json", {"schema": VERSION, "status": "approved", "annotation_format": "hbb8",
-                                     "source": source, "records": approved, "review_evidence": evidence})
-    with (out/"inventory.csv").open("w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(["image", "annotation", "kind", "classes_present"])
-        for item in approved:
-            writer.writerow([Path(item["image"]).name, item["annotation"], item["kind"],
-                             json.dumps(item["classes_present"], ensure_ascii=False)])
-    print(f"Approved {len(approved)} images into {out}. Add external captions.csv before training.")
-
+            shutil.copy2(safe_path(directory, item[name]), destination)
+    print(f"Approved {len(selected)} images into {out}. Use external verified captions for training.")
 
 def sheets(args: argparse.Namespace) -> None:
-    """Regenerate sheets without changing clean images, manifests or review decisions."""
     root = args.candidates.expanduser().resolve()
-    manifest = json.loads((root/"manifest.json").read_text(encoding="utf-8"))
-    if manifest.get("schema") != VERSION:
-        raise ValueError("Unsupported candidate schema")
-    build_contact_sheets(root, manifest["records"], manifest["source"]["classes"], args.sheet_size)
-    print(f"Contact sheets: {root/'review'}")
-
+    records, source = load_candidates(root)
+    build_contact_sheets(root, records, source["classes"], args.sheet_size)
+    print(f"Contact sheets: {root / 'review'}")
 
 def parser(*, utility: bool = False) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)

@@ -8,7 +8,6 @@ import argparse
 import bisect
 import csv
 import hashlib
-import json
 import math
 import re
 import shutil
@@ -918,8 +917,6 @@ def main() -> int:
 
     output_dir.mkdir(parents=True, exist_ok=True)
     issues_path = output_dir / "invalid_annotations.csv"
-    manifest_path = output_dir / "manifest.csv"
-    stats_path = output_dir / "stats.json"
 
     selected_classes = DOTA_CLASSES if args.dataset_type == "dota" else FAIR1M_CLASSES
     stride = max(1, int(round(args.chip_size * (1.0 - args.overlap))))
@@ -936,31 +933,8 @@ def main() -> int:
         expected = ".txt" if args.dataset_type == "dota" else ".xml"
         raise SystemExit(f"No {expected} annotations found below: {dataset_root}")
 
-    stats: Dict[str, object] = {
-        "dataset_type": args.dataset_type,
-        "dataset_dir": str(dataset_root),
-        "output_dir": str(output_dir),
-        "classes": sorted(selected_classes),
-        "chip_size": args.chip_size,
-        "overlap": args.overlap,
-        "stride": stride,
-        "thresholds": {
-            "min_visible_ratio": args.min_visible_ratio,
-            "min_box_side": args.min_box_side,
-            "min_box_area": args.min_box_area,
-            "max_aspect_ratio": args.max_aspect_ratio,
-            "min_source_inside_ratio": args.min_source_inside_ratio,
-            "min_source_polygon_area": args.min_source_polygon_area,
-            "max_invalid_ratio": args.max_invalid_ratio,
-            "min_objects": args.min_objects,
-        },
-        "source_images_found": len(images),
-    }
 
     counters: Counter = Counter()
-    output_class_counts: Counter = Counter()
-    source_class_counts: Counter = Counter()
-    split_chip_counts: Counter = Counter()
 
     issue_fields = [
         "source_image",
@@ -970,29 +944,10 @@ def main() -> int:
         "reason",
         "details",
     ]
-    manifest_fields = [
-        "image",
-        "annotation",
-        "split",
-        "dataset_type",
-        "source_image",
-        "source_annotation",
-        "x",
-        "y",
-        "chip_size",
-        "overlap",
-        "object_count",
-        "classes",
-        "class_counts_json",
-    ]
 
-    with issues_path.open("w", encoding="utf-8", newline="") as issue_file, manifest_path.open(
-        "w", encoding="utf-8", newline=""
-    ) as manifest_file:
+    with issues_path.open("w", encoding="utf-8", newline="") as issue_file:
         issue_writer = csv.DictWriter(issue_file, fieldnames=issue_fields)
-        manifest_writer = csv.DictWriter(manifest_file, fieldnames=manifest_fields)
         issue_writer.writeheader()
-        manifest_writer.writeheader()
 
         for image_path in tqdm(images, desc="chipping source images"):
             candidates = annotation_index.get(image_path.stem.casefold(), [])
@@ -1029,7 +984,6 @@ def main() -> int:
                 )
                 continue
 
-            source_class_counts.update(raw_counts)
             counters["source_objects_all_classes"] += sum(raw_counts.values())
             counters["source_selected_candidates"] += len(parsed)
 
@@ -1122,8 +1076,6 @@ def main() -> int:
                         window_objects[(x_index, y_index)].append(annotation_index_in_image)
 
             split = infer_split(image_path, dataset_root)
-            image_rel = image_path.relative_to(dataset_root).as_posix()
-            annotation_rel = annotation_path.relative_to(dataset_root).as_posix()
 
             for x_index, y_index in sorted(
                 window_objects, key=lambda key: (y_positions[key[1]], x_positions[key[0]])
@@ -1177,46 +1129,14 @@ def main() -> int:
                     encoding="utf-8",
                 )
 
-                chip_counts = Counter(box.label for box in accepted_boxes)
-                output_class_counts.update(chip_counts)
                 counters["chips_written"] += 1
                 counters["objects_written"] += len(accepted_boxes)
-                split_chip_counts[split] += 1
 
-                manifest_writer.writerow(
-                    {
-                        "image": image_output.relative_to(output_dir).as_posix(),
-                        "annotation": label_output.relative_to(output_dir).as_posix(),
-                        "split": split,
-                        "dataset_type": args.dataset_type,
-                        "source_image": image_rel,
-                        "source_annotation": annotation_rel,
-                        "x": x_start,
-                        "y": y_start,
-                        "chip_size": args.chip_size,
-                        "overlap": args.overlap,
-                        "object_count": len(accepted_boxes),
-                        "classes": "|".join(sorted(chip_counts)),
-                        "class_counts_json": json.dumps(
-                            dict(sorted(chip_counts.items())), separators=(",", ":")
-                        ),
-                    }
-                )
 
     invalid_selected = int(counters["invalid_selected_source_objects"])
     valid_selected = int(counters["valid_selected_source_objects"])
     invalid_ratio = invalid_selected / max(1, valid_selected + invalid_selected)
 
-    stats.update(
-        {
-            "counters": dict(sorted(counters.items())),
-            "source_class_counts": dict(sorted(source_class_counts.items())),
-            "output_class_counts": dict(sorted(output_class_counts.items())),
-            "split_chip_counts": dict(sorted(split_chip_counts.items())),
-            "invalid_selected_ratio": invalid_ratio,
-        }
-    )
-    stats_path.write_text(json.dumps(stats, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
     print("\nDone")
     print(f"Output directory: {output_dir}")
@@ -1224,8 +1144,6 @@ def main() -> int:
     print(f"Chips written: {counters['chips_written']}")
     print(f"Objects written: {counters['objects_written']}")
     print(f"Invalid selected source-object ratio: {invalid_ratio:.2%}")
-    print(f"Manifest: {manifest_path}")
-    print(f"Statistics: {stats_path}")
     print(f"Invalid-annotation log: {issues_path}")
 
     if counters["chips_written"] == 0:
