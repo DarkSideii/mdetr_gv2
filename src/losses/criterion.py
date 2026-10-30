@@ -139,7 +139,7 @@ class SetCriterion(nn.Module):
         token_targets = build_batch_token_targets(targets, outputs["text_offsets"], outputs["valid_token_mask"])
         losses: dict[str, Any] = {}
         matches = {}
-        zero = outputs["encoder_outputs"]["pred_token_logits"].sum() * 0.0
+        zero = outputs["encoder_outputs"]["pred_token_logits"][..., -1].float().sum() * 0.0
         encoder_total = decoder_total = zero
         if scales.encoder > 0:
             encoder = outputs["encoder_outputs"]
