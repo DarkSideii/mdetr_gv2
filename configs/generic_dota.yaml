@@ -59,11 +59,14 @@ loss:
     l1: 5.0
     gsiou: 2.0
   weights:
+    encoder_token: 2.0
+    encoder_intermediate_token: 0.5
     decoder_token: 1.0
     decoder_l1: 5.0
     decoder_gsiou: 2.0
     decoder_auxiliary: 1.0
   no_object_weight: 0.1
+  encoder_token_negative_ratio: 3.0
   gsiou:
     gamma: -3.0
     kappa: 16.0
@@ -96,16 +99,21 @@ training:
   metrics:
     iou_threshold: 0.5
   phases:
+    encoder_pretrain:
+      epochs: 200
+      encoder_lr_scale: 1.0
     joint:
       epochs: 100
       encoder_lr_scale: 0.25
       decoder_lr_scale: 1.0
+      encoder_loss_scale: 0.5
       auxiliary_scale: 1.0
       coco_eval: true
     localization:  # Optional Phase 3; run only when explicitly selected.
       epochs: 10
       encoder_lr_scale: 0.1
       decoder_lr_scale: 1.0
+      encoder_loss_scale: 0.25
       decoder_token_scale: 0.5
       decoder_l1_scale: 1.0
       decoder_gsiou_scale: 1.0

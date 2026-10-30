@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import dataclass
 
 import torch
 from torch import nn
@@ -12,6 +13,13 @@ from ...ops import (
     OfficialMultiScaleDeformableAttention,
     RoPEKeyAwareMultiScaleDeformableAttention,
 )
+
+
+@dataclass
+class MultimodalEncoderOutput:
+    memory: torch.Tensor
+    grounding_logits: torch.Tensor
+    intermediate_grounding_logits: list[torch.Tensor]
 
 
 class EncoderLayer(nn.Module):
@@ -75,7 +83,7 @@ class EncoderLayer(nn.Module):
         memory_padding_mask: torch.Tensor,
         text_tokens: torch.Tensor,
         valid_token_mask: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         positioned = self.position(memory, base_coordinates)
         common = dict(
             query=positioned,
@@ -103,7 +111,7 @@ class EncoderLayer(nn.Module):
         ff = self.linear2(self.dropout(self.activation(self.linear1(memory))))
         memory = self.norm_ffn(memory + self.dropout(ff))
         memory = memory * dense_query_mask.unsqueeze(-1).to(memory.dtype)
-        return memory
+        return memory, grounding.logits
 
 
 class DeformableMultimodalEncoder(nn.Module):
@@ -156,9 +164,10 @@ class DeformableMultimodalEncoder(nn.Module):
         memory_padding_mask: torch.Tensor,
         text_tokens: torch.Tensor,
         valid_token_mask: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> MultimodalEncoderOutput:
+        layer_logits = []
         for layer in self.layers:
-            memory = layer(
+            memory, logits = layer(
                 memory,
                 base_coordinates=base_coordinates,
                 reference_points=reference_points,
@@ -169,4 +178,5 @@ class DeformableMultimodalEncoder(nn.Module):
                 text_tokens=text_tokens,
                 valid_token_mask=valid_token_mask,
             )
-        return memory
+            layer_logits.append(logits)
+        return MultimodalEncoderOutput(memory, layer_logits[-1], layer_logits[:-1])

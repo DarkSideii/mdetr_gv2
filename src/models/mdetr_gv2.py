@@ -143,15 +143,43 @@ class MDETRGv2(nn.Module):
         return {
             "text": text,
             "multiscale": multiscale,
-            "memory": encoded,
+            "memory": encoded.memory,
+            "grounding_logits": encoded.grounding_logits,
+            "intermediate_grounding_logits": encoded.intermediate_grounding_logits,
+            "dense_query_mask": ~multiscale.padding_mask,
         }
+
+    @staticmethod
+    def _encoder_public_outputs(state: dict[str, Any]) -> dict[str, Any]:
+        text = state["text"]
+        return {
+            "encoder_outputs": {
+                "pred_token_logits": state["grounding_logits"],
+                "query_mask": state["dense_query_mask"],
+            },
+            "encoder_grounding_aux": [
+                {"pred_token_logits": logits, "query_mask": state["dense_query_mask"]}
+                for logits in state["intermediate_grounding_logits"]
+            ],
+            "text_offsets": text.offsets,
+            "valid_token_mask": text.valid_token_mask,
+            "text_attention_mask": text.attention_mask,
+        }
+
+    def forward_encoder(self, samples: NestedTensor, captions: list[str]) -> dict[str, Any]:
+        """Train caption-token grounding without encoder box predictions."""
+        return self._encoder_public_outputs(self._encode(samples, captions))
 
     def forward(
         self,
         samples: NestedTensor,
         captions: list[str],
+        *,
+        encoder_only: bool = False,
     ) -> dict[str, Any]:
         state = self._encode(samples, captions)
+        if encoder_only:
+            return self._encoder_public_outputs(state)
         text = state["text"]
         multiscale = state["multiscale"]
         memory = state["memory"]
@@ -181,12 +209,10 @@ class MDETRGv2(nn.Module):
         ]
 
         return {
+            **self._encoder_public_outputs(state),
             "pred_boxes": decoded.boxes[-1],
             "pred_token_logits": decoded.grounding_logits[-1],
             "query_mask": queries.query_mask,
             "aux_outputs": aux_outputs,
-            "text_offsets": text.offsets,
-            "valid_token_mask": text.valid_token_mask,
-            "text_attention_mask": text.attention_mask,
             "initial_reference_points": decoded.initial_reference_points,
         }

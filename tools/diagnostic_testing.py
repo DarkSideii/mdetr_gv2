@@ -941,12 +941,14 @@ def gradient_stats(model) -> dict[str, float]:
 def run_probe(cp, config, training, evaluation, args, out: Path, *, memorize: bool):
     from src.build import build_criterion
     from src.engine.optim import build_optimizer
-    from src.engine.trainer import build_training_phase
+    from src.engine.trainer import build_training_phase, _capture_base_trainability, _set_phase_trainability
     from src.utils import move_targets_to_device
     seed_all(args.seed)
     device, precision = device_and_precision(args, config)
     model = load_model(cp, config, device, allow_encoder_pretrain=memorize)
     phase = build_training_phase(config, 'joint')
+    base = _capture_base_trainability(model)
+    _set_phase_trainability(model, phase, base)
     criterion = build_criterion(config).to(device)
     criterion.load_state_dict(cp.get('criterion', {}), strict=False)
     optimizer = build_optimizer(model, config)
@@ -987,6 +989,7 @@ def run_probe(cp, config, training, evaluation, args, out: Path, *, memorize: bo
     window_loss, window_count = 0., 0
     for step in tqdm(range(1, args.steps + 1), desc='Memorize' if memorize else 'Control', unit='update'):
         model.train()
+        _set_phase_trainability(model, phase, base)
         if memorize:
             model.eval()  # Deterministic fit: gradients on, dropout and BN-stat updates off.
         criterion.train()

@@ -20,12 +20,14 @@ from ..data.ontologies import get_ontology
 from ..data.phrase_token_targets import build_batch_token_targets
 from ..losses.box_ops import box_cxcywh_to_xyxy, box_iou
 from ..losses.criterion import LossScales, SetCriterion
+from ..losses.matcher import match_encoder_tokens
 from ..utils import move_targets_to_device
 from .evaluator import CocoHBBAccumulator
 from .optim import WarmupStepPhaseScheduler, build_optimizer, build_scheduler
 
-PHASE_NAMES = ("joint", "localization")
+PHASE_NAMES = ("encoder_pretrain", "joint", "localization")
 _PHASE_LABELS = {
+    "encoder_pretrain": "Phase 1 - Encoder token pretraining",
     "joint": "Phase 2 - Joint training",
     "localization": "Phase 3 - Optional localization fine-tuning",
 }
@@ -35,6 +37,9 @@ _PHASE_LABELS = {
 class TrainingPhase:
     name: str
     epochs: int
+    run_decoder: bool
+    encoder_trainable: bool
+    decoder_trainable: bool
     encoder_lr_scale: float
     decoder_lr_scale: float
     loss_scales: LossScales
@@ -73,20 +78,26 @@ def build_training_phase(config: dict[str, Any], name: str) -> TrainingPhase:
     if name not in PHASE_NAMES:
         raise ValueError(f"Unknown phase '{name}'. Choose from: {', '.join(PHASE_NAMES)}")
     values = _phase_mapping(config, name)
-    defaults = {"joint": 100, "localization": 10}
+    defaults = {"encoder_pretrain": 200, "joint": 100, "localization": 10}
     epochs = int(values.get("epochs", defaults[name]))
     if epochs < 1:
         raise ValueError(f"training.phases.{name}.epochs must be positive.")
+    if name == "encoder_pretrain":
+        return TrainingPhase(name, epochs, False, True, False,
+                             float(values.get("encoder_lr_scale", 1.0)), 0.0,
+                             LossScales(encoder=1.0, decoder=0.0, auxiliary=0.0))
     if name == "joint":
-        return TrainingPhase(name, epochs,
+        return TrainingPhase(name, epochs, True, True, True,
                              float(values.get("encoder_lr_scale", 0.25)),
                              float(values.get("decoder_lr_scale", 1.0)),
-                             LossScales(auxiliary=float(values.get("auxiliary_scale", 1.0))),
+                             LossScales(encoder=float(values.get("encoder_loss_scale", 0.5)),
+                                        auxiliary=float(values.get("auxiliary_scale", 1.0))),
                              coco_eval=bool(values.get("coco_eval", True)))
-    return TrainingPhase(name, epochs,
+    return TrainingPhase(name, epochs, True, True, True,
                          float(values.get("encoder_lr_scale", 0.10)),
                          float(values.get("decoder_lr_scale", 1.0)),
-                         LossScales(decoder_token=float(values.get("decoder_token_scale", 0.5)),
+                         LossScales(encoder=float(values.get("encoder_loss_scale", 0.25)),
+                                    decoder_token=float(values.get("decoder_token_scale", 0.5)),
                                     decoder_l1=float(values.get("decoder_l1_scale", 1.0)),
                                     decoder_gsiou=float(values.get("decoder_gsiou_scale", 1.0)),
                                     auxiliary=float(values.get("auxiliary_scale", 0.5))),
@@ -94,7 +105,7 @@ def build_training_phase(config: dict[str, Any], name: str) -> TrainingPhase:
 
 
 def build_training_phases(config: dict[str, Any], *, include_optional: bool = False) -> list[TrainingPhase]:
-    names = PHASE_NAMES if include_optional else PHASE_NAMES[:1]
+    names = PHASE_NAMES if include_optional else PHASE_NAMES[:2]
     return [build_training_phase(config, name) for name in names]
 
 
@@ -109,6 +120,19 @@ def _autocast_context(device: torch.device, precision: str):
     if precision in {"bf16", "fp16"}:
         return torch.autocast("cuda", dtype=torch.bfloat16 if precision == "bf16" else torch.float16)
     raise ValueError(f"Unknown precision: {precision}")
+
+
+def _capture_base_trainability(model: nn.Module) -> dict[str, bool]:
+    return {name: parameter.requires_grad for name, parameter in model.named_parameters()}
+
+
+def _set_phase_trainability(model: nn.Module, phase: TrainingPhase, base: dict[str, bool]) -> None:
+    for name, parameter in model.named_parameters():
+        enabled = phase.decoder_trainable if name.startswith("decoder.") else phase.encoder_trainable
+        parameter.requires_grad_(base.get(name, False) and enabled)
+    for name in ("backbone", "text", "fusion", "encoder"):
+        getattr(model, name).train(phase.encoder_trainable)
+    model.decoder.train(phase.decoder_trainable)
 
 
 def _token_probabilities(logits: torch.Tensor, valid_token_mask: torch.Tensor) -> torch.Tensor:
@@ -129,6 +153,14 @@ def _matched_span_values(probabilities, token_targets, batch_index, source_indic
 def _aligned_box_iou(predicted_cxcywh: torch.Tensor, target_cxcywh: torch.Tensor) -> torch.Tensor:
     pairwise, _ = box_iou(box_cxcywh_to_xyxy(predicted_cxcywh), box_cxcywh_to_xyxy(target_cxcywh))
     return pairwise.diagonal()
+
+
+def _add_encoder_metrics(accumulator, *, outputs, token_targets, valid_token_mask, indices):
+    probabilities = _token_probabilities(outputs["pred_token_logits"], valid_token_mask)
+    for b, (source, destination) in enumerate(indices):
+        if source.numel():
+            mass, _ = _matched_span_values(probabilities, token_targets, b, source, destination)
+            accumulator.add_sum("encoder_span_mass", mass.sum(), mass.numel())
 
 
 def _grounding_scores(outputs, valid_token_mask):
@@ -162,14 +194,21 @@ def _add_decoder_recalls(accumulator, *, outputs, targets, token_targets, valid_
         accumulator.add_sum("decoder_grounded_recall", ((iou >= iou_threshold) & token_hit).any(0).float().sum(), n)
 
 
-def _collect_batch_metrics(accumulator, *, outputs, targets, criterion, iou_threshold, matches=None):
+def _collect_batch_metrics(accumulator, *, outputs, targets, criterion, iou_threshold,
+                           matches=None):
     token_targets = build_batch_token_targets(targets, outputs["text_offsets"], outputs["valid_token_mask"])
-    indices = (matches["decoder"] if matches is not None and "decoder" in matches
-               else criterion.matcher(outputs, targets, token_targets))
-    _add_decoder_metrics(accumulator, outputs=outputs, targets=targets, token_targets=token_targets,
-                         valid_token_mask=outputs["valid_token_mask"], decoder_indices=indices)
-    _add_decoder_recalls(accumulator, outputs=outputs, targets=targets, token_targets=token_targets,
-                         valid_token_mask=outputs["valid_token_mask"], iou_threshold=iou_threshold)
+    encoder = outputs["encoder_outputs"]
+    encoder_matches = (matches["encoder"] if matches and "encoder" in matches
+                       else match_encoder_tokens(encoder, token_targets))
+    _add_encoder_metrics(accumulator, outputs=encoder, token_targets=token_targets,
+                         valid_token_mask=outputs["valid_token_mask"], indices=encoder_matches)
+    if "pred_boxes" in outputs:
+        indices = (matches["decoder"] if matches and "decoder" in matches
+                   else criterion.matcher(outputs, targets, token_targets))
+        _add_decoder_metrics(accumulator, outputs=outputs, targets=targets, token_targets=token_targets,
+                             valid_token_mask=outputs["valid_token_mask"], decoder_indices=indices)
+        _add_decoder_recalls(accumulator, outputs=outputs, targets=targets, token_targets=token_targets,
+                             valid_token_mask=outputs["valid_token_mask"], iou_threshold=iou_threshold)
 
 
 def _add_loss_metrics(accumulator, losses):
@@ -188,7 +227,7 @@ def validation_summary(model, criterion, loader, device, precision, phase, loss_
     for samples, targets, captions in loader:
         samples, targets = samples.to(device), move_targets_to_device(targets, device)
         with _autocast_context(device, precision):
-            outputs = model(samples, captions)
+            outputs = model(samples, captions, encoder_only=not phase.run_decoder)
             losses = criterion(outputs, targets, loss_scales=loss_scales, return_matches=True)
         _add_loss_metrics(accumulator, losses)
         _collect_batch_metrics(accumulator, outputs=outputs, targets=targets, criterion=criterion,
@@ -208,18 +247,31 @@ def _metric_line(label, metrics, keys):
     return f"{label}: {' '.join(values)}" if values else None
 
 
-def _phase_metric_lines(metrics) -> list[str]:
+def _phase_metric_lines(metrics, phase) -> list[str]:
     decoder = ["decoder_box_iou", "decoder_span_mass", "decoder_grounded_recall"]
     decoder_losses = ["val_decoder_token", "val_decoder_l1", "val_decoder_gsiou"]
-    groups = [("losses", decoder_losses), ("decoder", decoder),
-              ("COCO HBB", ["AP", "AP50", "AP75", "APS", "APM", "APL"]),
-              ("final detections", ["detection_recall@100"])]
+    if phase.name == "encoder_pretrain":
+        groups = [("encoder", ["encoder_span_mass"]), ("encoder losses", ["val_encoder_token"])]
+    else:
+        groups = [("losses", ["val_encoder_token", *decoder_losses]),
+                  ("encoder", ["encoder_span_mass"]), ("decoder", decoder),
+                  ("COCO HBB", ["AP", "AP50", "AP75", "APS", "APM", "APL"]),
+                  ("final detections", ["detection_recall@100"])]
     return [line for label, keys in groups if (line := _metric_line(label, metrics, keys)) is not None]
 
 
 def _primary_metric(metrics, phase) -> tuple[str, float]:
+    if phase.name == "encoder_pretrain":
+        return "negative_val_loss", -metrics["val_loss"]
     key = "AP75" if phase.name == "localization" else "AP"
     return (key, metrics[key]) if key in metrics else ("negative_val_loss", -metrics["val_loss"])
+
+
+def _reported_metrics(metrics, phase) -> dict[str, float]:
+    if phase.name != "encoder_pretrain":
+        return dict(metrics)
+    keys = ["val_loss", "encoder_span_mass", *(key for key in metrics if key.startswith("val_encoder_"))]
+    return {key: metrics[key] for key in keys if key in metrics}
 
 
 def _write_metrics_csv(path: Path, row: dict[str, Any]) -> None:
@@ -265,6 +317,7 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
         raise RuntimeError("CUDA was requested but is unavailable.")
     model.to(device)
     criterion.to(device)
+    base_trainability = _capture_base_trainability(model)
     start_epoch = global_step = 0
     best_value, initialization_source = float("-inf"), None
     resume_checkpoint = None
@@ -291,6 +344,7 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
             initialization_source = str(resolved_init)
     model.train()
     criterion.train()
+    _set_phase_trainability(model, phase, base_trainability)
     optimizer = build_optimizer(model, config)
     accumulation = int(get(config, "training.accumulation_steps", 1))
     updates_per_epoch = max(1, math.ceil(len(train_loader) / accumulation))
@@ -331,7 +385,8 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
         print(f"scheduler restored at update {scheduler.step_count}; no LR restart.")
     if initialization_source:
         print(f"initialized from: {initialization_source}")
-    print(f"coco_eval={phase.coco_eval}")
+    print(f"decoder={'on' if phase.run_decoder else 'off'} encoder_trainable={phase.encoder_trainable} "
+          f"decoder_trainable={phase.decoder_trainable} coco_eval={phase.coco_eval}")
     metrics_path = phase_output / "metrics.csv"
     if resume is None and metrics_path.exists():
         metrics_path.unlink()
@@ -342,6 +397,7 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
             train_loader.dataset.set_epoch(epoch)
         model.train()
         criterion.train()
+        _set_phase_trainability(model, phase, base_trainability)
         trainable_parameters = [p for p in model.parameters() if p.requires_grad]
         epoch_start, running_loss = time.time(), 0.0
         for batch_index, (samples, targets, captions) in enumerate(train_loader):
@@ -350,7 +406,7 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
             window_start = (batch_index // accumulation) * accumulation
             window_size = min(accumulation, len(train_loader) - window_start)
             with _autocast_context(device, precision):
-                outputs = model(samples, captions)
+                outputs = model(samples, captions, encoder_only=not phase.run_decoder)
                 losses = criterion(outputs, targets, loss_scales=loss_scales)
                 loss = losses["loss_total"] / window_size
             if not torch.isfinite(loss):
@@ -384,10 +440,10 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
                                      ontology_classes=ontology.classes)
         elapsed, train_mean = time.time() - epoch_start, running_loss / max(1, len(train_loader))
         primary_name, primary_value = _primary_metric(metrics, phase)
-        reported = dict(metrics)
+        reported = _reported_metrics(metrics, phase)
         print(f"\n{phase.label} | Epoch {epoch + 1}/{phase.epochs} | train_loss={train_mean:.4f} "
               f"val_loss={metrics['val_loss']:.4f} seconds={elapsed:.1f}")
-        for line in _phase_metric_lines(metrics):
+        for line in _phase_metric_lines(metrics, phase):
             print(line)
         _write_metrics_csv(metrics_path, {"phase": phase.name, "epoch": epoch + 1, "phase_epochs": phase.epochs,
                                          "train_loss": train_mean, "seconds": elapsed, "primary_metric": primary_name,

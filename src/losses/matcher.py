@@ -91,3 +91,24 @@ class HungarianMatcher(nn.Module):
             )
             matches.append((source_indices, target_indices))
         return matches
+
+
+@torch.no_grad()
+def match_encoder_tokens(
+    outputs: dict[str, torch.Tensor], token_targets: list[torch.Tensor],
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Match dense encoder features to caption phrases using token scores only."""
+    logits, mask = outputs["pred_token_logits"], outputs["query_mask"]
+    matches = []
+    for batch_index, phrases in enumerate(token_targets):
+        active = torch.nonzero(mask[batch_index], as_tuple=False).flatten()
+        if not phrases.shape[0] or not active.numel():
+            empty = torch.empty(0, dtype=torch.long, device=logits.device)
+            matches.append((empty, empty))
+            continue
+        probabilities = logits[batch_index, active].float().softmax(-1)[..., :phrases.shape[-1]]
+        cost = -probabilities @ phrases.to(probabilities.device, dtype=probabilities.dtype).T
+        source, target = linear_sum_assignment(cost.cpu().numpy())
+        matches.append((active[torch.as_tensor(source, device=active.device)],
+                        torch.as_tensor(target, device=active.device)))
+    return matches

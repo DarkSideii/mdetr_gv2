@@ -80,7 +80,7 @@ def test_phase_metrics_and_selection(modules):
         phase = t.build_training_phase({}, phase_name)
         expected = {'joint': ('AP', .2), 'localization': ('AP75', .1)}[phase_name]
         assert t._primary_metric(metrics, phase) == expected
-        assert t._phase_metric_lines(metrics)
+        assert t._phase_metric_lines(metrics, phase)
 
 
 def test_strict_checkpoint_roundtrip(modules, tmp_path):

@@ -9,8 +9,8 @@ This branch is learned-query-only. The dynamic-query baseline remains on `main`.
 - `model.num_queries` learned positional embeddings (default 100); zero initial content.
 - 2D reference points refined by each decoder layer's predicted box center.
 - 4D decoder box predictions and full-caption token grounding, including no-object.
-- One-to-one Hungarian matching with token-span, L1 and GSIoU costs.
-- Auxiliary decoder supervision at every layer; decoder losses train the encoder through shared memory.
+- Encoder token-only matching and supervision; no encoder box prediction or regression loss.
+- Decoder Hungarian matching with token-span, L1 and GSIoU costs, including auxiliary layers.
 
 There is no query-mode switch, proposal ranking, binary objectness head or
 objectness loss. The encoder still supplies image-conditioned multimodal memory.
@@ -33,28 +33,28 @@ Ground-truth class lists are not model inputs.
 
 Remove obsolete `model.query_mode`, `model.dynamic_queries`,
 `loss.weights.encoder_objectness`, and `training.metrics.seed_topk` settings.
-Also remove `training.phases.encoder_pretrain`, `training.phases.decoder_handoff`,
-encoder loss weights and any
+Also remove `training.phases.decoder_handoff`, encoder L1/GSIoU weights and any
 `auxiliary_start`/`auxiliary_end` keys. Remove the old global
 `scheduler.step_drop_last_epochs` to use the per-run 10% default, or explicitly
 set it for the phase being launched. Other data and optimizer settings remain.
 
 ## Training
 
-Training runs jointly from the first epoch. The original Phase 1 checkpoint can
-still initialize the multimodal encoder, but encoder-only pretraining and its
-coarse-box supervision have been removed.
+Phase 1 trains encoder caption-token grounding without box supervision.
+Phase 2 trains the encoder and learned-query decoder jointly; localization
+remains an optional third phase.
 
 | Phase | CLI name | Epochs | LR × 0.1 | Best checkpoint |
 |---|---|---:|---|---|
+| 1 — Encoder token pretraining | `encoder_pretrain` | 200 | 181–200 | Lowest validation token loss |
 | 2 — Joint training | `joint` | 100 | 91–100 | Highest validation AP |
 | 3 — Optional localization | `localization` | 10 | 10 | Highest validation AP75 |
 
 Use the original train/holdout split throughout. Joint training can initialize
-from the existing `encoder_pretrain/checkpoint_best.pt`; the removed proposal
-head is discarded, and the decoder starts fresh. Both encoder and decoder
-receive gradients from decoder losses. The encoder LR multiplier is 0.25 and
-the decoder LR multiplier is 1.0.
+from `encoder_pretrain/checkpoint_best.pt`; a legacy proposal head is ignored
+and the decoder starts fresh. Encoder token losses remain active during joint
+training (scale 0.5), alongside decoder supervision. The encoder LR multiplier
+is 0.25 and the decoder LR multiplier is 1.0.
 CLIP remains frozen by default.
 
 Decoder token/L1/GSIoU coefficients are **1/5/2**; no-object is **0.1**.
@@ -69,13 +69,18 @@ an interrupted run instead. Optional localization runs only when selected.
 
 ```bash
 python -u train.py --config configs/gv2_dota_learned.yaml \
+  --phase encoder_pretrain --output-dir outputs/gv2_dota_learned \
+  --set data.holdout.manifest_path=outputs/train_val_split.json \
+  --set 'data.synthetic={}' --set scheduler.step_drop_last_epochs=20
+
+python -u train.py --config configs/gv2_dota_learned.yaml \
   --phase joint --output-dir outputs/gv2_dota_learned \
   --init-checkpoint outputs/gv2_dota_learned/encoder_pretrain/checkpoint_best.pt \
   --set data.holdout.manifest_path=outputs/train_val_split.json \
   --set scheduler.step_drop_last_epochs=10
 ```
 
-The existing Phase 1 checkpoint remains usable for initialization. Old joint
+Older Phase 1 checkpoints remain usable for initialization. Old joint
 checkpoints cannot be resumed after removing the encoder proposal head.
 
 Copy-Paste and oversampling remain optional. Joint training can
