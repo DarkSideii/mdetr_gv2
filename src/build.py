@@ -54,8 +54,10 @@ def _raw_dataset(config: dict[str, Any], *, test: bool = False) -> GroundingChip
 
 def _training_datasets(config: dict[str, Any]) -> tuple[GroundingChipDataset, GroundingChipDataset]:
     full = _raw_dataset(config)
-    manifest_path = Path(get(config, "training.output_dir", "outputs/run")).expanduser().resolve()
-    manifest_path = manifest_path / "train_val_split.json"
+    manifest_path = get(config, "data.holdout.manifest_path")
+    if manifest_path is None:
+        manifest_path = Path(get(config, "training.output_dir", "outputs/run")) / "train_val_split.json"
+    manifest_path = Path(manifest_path).expanduser().resolve()
     print("Preparing proportional source-grouped holdout from real train/ only...", flush=True)
     train_indices, val_indices, metadata = partition_training_records(
         full.records, root=full.root, dataset_type=full.ontology.name, manifest_path=manifest_path,

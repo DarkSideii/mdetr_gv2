@@ -357,12 +357,20 @@ def load_inputs(args, out: Path):
     if out.is_relative_to(real_root) or out.is_relative_to(training_root):
         raise ValueError('Diagnostic output must be outside the real dataset and original training output.')
     config.setdefault('training', {}).update(output_dir=str(out / 'loader_state'), workers=0)
-    saved_split = training_root / 'train_val_split.json'
+    saved_split = get(config, 'data.holdout.manifest_path')
+    if saved_split is None:
+        saved_split = training_root / 'train_val_split.json'
+    saved_split = Path(saved_split).expanduser().resolve()
+    if not saved_split.is_file() and get(config, 'data.holdout.manifest_path') is None:
+        fallback = training_root.parent / 'train_val_split.json'
+        if fallback.is_file():
+            saved_split = fallback
     if not saved_split.is_file():
         raise FileNotFoundError(f'Original training split is required: {saved_split}. Do not regenerate it.')
     destination = out / 'loader_state' / 'train_val_split.json'
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(saved_split, destination)
+    config.setdefault('data', {}).setdefault('holdout', {})['manifest_path'] = str(destination)
     train_loader, val_loader = build_dataloaders(config)
     check_checkpoint_split(cp, val_loader.dataset.split_metadata)
     if val_loader.dataset.role != 'val' or val_loader.dataset.transforms.train:
