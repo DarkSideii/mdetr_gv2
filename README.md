@@ -51,9 +51,9 @@ remains an optional third phase.
 | 3 — Optional localization | `localization` | 10 | 10 | Highest validation AP75 |
 
 Use the original train/holdout split throughout. Joint training can initialize
-from `encoder_pretrain/checkpoint_best.pt`; a legacy proposal head is ignored
-and the decoder starts fresh. Encoder token losses remain active during joint
-training (scale 0.5), alongside decoder supervision. The encoder LR multiplier
+from `encoder_pretrain/checkpoint_best.pt`; encoder weights must match the
+current architecture, and the decoder starts fresh. Encoder token losses remain
+active during joint training (scale 0.5), alongside decoder supervision. The encoder LR multiplier
 is 0.25 and the decoder LR multiplier is 1.0.
 CLIP remains frozen by default.
 
@@ -79,9 +79,6 @@ python -u train.py --config configs/gv2_dota_learned.yaml \
   --set data.holdout.manifest_path=outputs/train_val_split.json \
   --set scheduler.step_drop_last_epochs=10
 ```
-
-Older Phase 1 checkpoints remain usable for initialization. Old joint
-checkpoints cannot be resumed after removing the encoder proposal head.
 
 Copy-Paste and oversampling remain optional. Joint training can
 attach approved training-only images via `--synthetic-root`,

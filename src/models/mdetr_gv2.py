@@ -91,13 +91,12 @@ class MDETRGv2(nn.Module):
     def load_checkpoint_weights(
         self, checkpoint: dict[str, Any], *, allow_encoder_pretrain: bool = False,
     ) -> None:
-        """Restore current weights or transfer the encoder from a legacy Phase 1 checkpoint."""
+        """Restore weights or initialize from matching Phase 1 encoder weights."""
         state = checkpoint["model"]
         if allow_encoder_pretrain and checkpoint.get("phase") == "encoder_pretrain":
             current = self.state_dict()
-            # The legacy proposal head was removed; all remaining encoder weights must match.
             encoder = {key: value for key, value in state.items()
-                       if not key.startswith(("decoder.", "proposal_head."))}
+                       if not key.startswith("decoder.")}
             expected = {key for key in current if not key.startswith("decoder.")}
             missing, unexpected = expected - encoder.keys(), encoder.keys() - expected
             if missing or unexpected:
@@ -108,7 +107,7 @@ class MDETRGv2(nn.Module):
             mismatched = [key for key in encoder if encoder[key].shape != current[key].shape]
             if mismatched:
                 raise RuntimeError(f"Phase 1 encoder size mismatch: {sorted(mismatched)}")
-            # Decoder tensors remain freshly initialized, including the new box semantics.
+            # Keep the decoder's fresh initialization.
             current.update(encoder)
             state = current
         elif checkpoint.get("query_design") != self.decoder.query_design:

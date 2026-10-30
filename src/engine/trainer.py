@@ -261,10 +261,10 @@ def _phase_metric_lines(metrics, phase) -> list[str]:
 
 
 def _primary_metric(metrics, phase) -> tuple[str, float]:
-    if phase.name == "encoder_pretrain":
-        return "negative_val_loss", -metrics["val_loss"]
+    if not phase.coco_eval:
+        return "val_loss", metrics["val_loss"]
     key = "AP75" if phase.name == "localization" else "AP"
-    return (key, metrics[key]) if key in metrics else ("negative_val_loss", -metrics["val_loss"])
+    return key, metrics[key]
 
 
 def _reported_metrics(metrics, phase) -> dict[str, float]:
@@ -319,16 +319,21 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
     criterion.to(device)
     base_trainability = _capture_base_trainability(model)
     start_epoch = global_step = 0
-    best_value, initialization_source = float("-inf"), None
+    best_value = -math.inf if phase.coco_eval else math.inf
+    initialization_source = None
     resume_checkpoint = None
     if resume:
         resume_path = Path(resume).expanduser().resolve()
         resume_checkpoint = _load_model_checkpoint(model, criterion, resume_path, data_split)
         if resume_checkpoint.get("phase", phase.name) != phase.name:
             raise ValueError("Resume checkpoint belongs to a different phase.")
+        expected_metric = ("val_loss" if not phase.coco_eval else
+                           "AP75" if phase.name == "localization" else "AP")
+        if resume_checkpoint.get("primary_metric", {}).get("name") != expected_metric:
+            raise ValueError("Resume checkpoint uses a different selection metric.")
         start_epoch = int(resume_checkpoint.get("phase_epoch", -1)) + 1
         global_step = int(resume_checkpoint.get("global_step", 0))
-        best_value = float(resume_checkpoint.get("best_value", float("-inf")))
+        best_value = float(resume_checkpoint["best_value"])
         initialization_source = str(resume_path)
     else:
         previous = _previous_phase_name(phase.name)
@@ -448,7 +453,7 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
         _write_metrics_csv(metrics_path, {"phase": phase.name, "epoch": epoch + 1, "phase_epochs": phase.epochs,
                                          "train_loss": train_mean, "seconds": elapsed, "primary_metric": primary_name,
                                          "primary_value": primary_value, **reported})
-        improved = primary_value > best_value
+        improved = primary_value > best_value if phase.coco_eval else primary_value < best_value
         if improved:
             best_value = primary_value
         checkpoint = {
