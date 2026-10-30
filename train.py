@@ -40,7 +40,7 @@ def main() -> int:
     parser.add_argument("--phase", required=True, choices=PHASE_NAMES)
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--init-checkpoint", default=None,
-                        help="Load model weights; later phases default to the previous phase's best checkpoint.")
+                        help="Initialize from a checkpoint; legacy Phase 1 encoder weights are supported.")
     parser.add_argument("--resume", default=None,
                         help="Restore model, optimizer and scheduler within the selected phase.")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")

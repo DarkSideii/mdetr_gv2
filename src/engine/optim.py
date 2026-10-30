@@ -37,8 +37,6 @@ def _parameter_component(name: str) -> str:
         return "text_encoder"
     if lowered.startswith("text.projection") or lowered.startswith("text.norm"):
         return "text_projection"
-    if lowered.startswith("proposal_head."):
-        return "encoder_heads"
     if lowered.startswith("decoder."):
         return "decoder"
     if lowered.startswith("encoder."):
@@ -58,7 +56,7 @@ def _lr_for_parameter(name: str, config: dict[str, Any]) -> float:
         return float(get(config, "optimizer.lr_text_encoder", 1e-6))
     if lowered.startswith("text.projection") or lowered.startswith("text.norm"):
         return float(get(config, "optimizer.lr_text_projection", 5e-5))
-    if lowered.startswith("proposal_head.") or "box_heads" in lowered:
+    if "box_heads" in lowered:
         return float(get(config, "optimizer.lr_heads", 2e-4))
     return float(get(config, "optimizer.lr_main", 1e-4))
 

@@ -1,6 +1,5 @@
 """Phase, optimizer, scheduler and resume regressions without pretrained weights."""
 from copy import deepcopy
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -74,8 +73,6 @@ def test_scheduler_rejects_changed_type_and_update_count(modules):
 
 def test_optimizer_includes_encoder_and_queries_in_phase_two(modules):
     model = make_model(modules, num_queries=17)
-    phase = modules.trainer.build_training_phase({}, 'joint')
-    modules.trainer._set_phase_trainability(model, phase, modules.trainer._capture_base_trainability(model))
     opt = modules.optim.build_optimizer(model, {})
     assert {g['side'] for g in opt.param_groups} == {'encoder', 'decoder'}
     included = {id(p) for g in opt.param_groups for p in g['params']}
@@ -85,63 +82,3 @@ def test_optimizer_includes_encoder_and_queries_in_phase_two(modules):
     assert all(id(p) in included for p in model.encoder.parameters())
 
 
-@pytest.mark.parametrize('kind', ['cosine', 'step'])
-def test_real_training_loop_accumulation_and_resume(modules, tmp_path, monkeypatch, kind):
-    t = modules.trainer
-    metadata = {'fingerprint': 'toy-training'}
-    class Loader:
-        def __init__(self, role):
-            self.dataset = SimpleNamespace(role=role, split_metadata=metadata)
-        def __len__(self):
-            return 3
-        def __iter__(self):
-            for _ in range(3):
-                yield torch.ones(1, 2), [], ['ship']
-    class Model(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.encoder, self.decoder = nn.Linear(2, 1), nn.Linear(1, 1)
-        def forward(self, samples, captions, encoder_only=False):
-            assert encoder_only
-            return self.encoder(samples)
-    class Criterion(nn.Module):
-        def forward(self, output, targets, **kwargs):
-            return {'loss_total': output.square().mean()}
-    config = dict(
-        data={'dataset_type': 'dota', 'image_size': 704},
-        optimizer={'lr_main': .01, 'weight_decay': 0.},
-        scheduler={'type': kind, 'warmup_fraction': .25, 'step_drop_last_epochs': 1, 'step_gamma': .1},
-        training={'device': 'cpu', 'precision': 'fp32', 'accumulation_steps': 2,
-                  'print_every': 1000, 'gradient_clip_norm': 1.,
-                  'phases': {'encoder_pretrain': {'epochs': 4}}})
-    monkeypatch.setattr(t, 'validation_summary', lambda *a, **k: {'val_loss': 1., 'encoder_span_mass': .5})
-    def run(root, resume=None):
-        torch.manual_seed(12)
-        t.train(model=Model(), criterion=Criterion(), train_loader=Loader('train'),
-                val_loader=Loader('val'), config=deepcopy(config), output_dir=root,
-                phase_name='encoder_pretrain', resume=resume)
-    run(tmp_path / 'full')
-    expected = torch.load(tmp_path / 'full/encoder_pretrain/checkpoint_last.pt', weights_only=True)
-    real_save = torch.save
-    class Interrupted(Exception):
-        pass
-    def interrupt(state, path, *a, **k):
-        real_save(state, path, *a, **k)
-        if str(path).endswith('checkpoint_last.pt') and state.get('phase_epoch') == 1:
-            raise Interrupted
-    with monkeypatch.context() as patch:
-        patch.setattr(torch, 'save', interrupt)
-        with pytest.raises(Interrupted):
-            run(tmp_path / 'resumed')
-    path = tmp_path / 'resumed/encoder_pretrain/checkpoint_last.pt'
-    run(tmp_path / 'resumed', resume=path)
-    actual = torch.load(path, weights_only=True)
-    assert actual['global_step'] == expected['global_step'] == 8
-    assert actual['scheduler'] == expected['scheduler']
-    assert actual['primary_metric'] == {'name': 'negative_val_loss', 'value': -1.}
-    for key in expected['model']:
-        torch.testing.assert_close(actual['model'][key], expected['model'][key], rtol=0, atol=0)
-    if kind == 'step':
-        assert actual['scheduler']['drop_step'] == 6
-    with pytest.raises(ValueError, match='already contains a run'):
-        run(tmp_path / 'resumed')

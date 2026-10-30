@@ -1,8 +1,8 @@
-"""Token-span, no-object and L1/GSIoU supervision for encoder and decoder outputs."""
+"""Token-span, no-object and box supervision for learned decoder queries."""
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Mapping
 
 import torch
@@ -17,8 +17,6 @@ from .matcher import HungarianMatcher
 
 @dataclass(frozen=True)
 class LossScales:
-    encoder: float = 1.0
-    decoder: float = 1.0
     decoder_token: float = 1.0
     decoder_l1: float = 1.0
     decoder_gsiou: float = 1.0
@@ -38,23 +36,18 @@ class LossScales:
 class SetCriterion(nn.Module):
     def __init__(
         self, matcher: HungarianMatcher, *, image_size: int = 704,
-        encoder_token_weight: float = 2.0, encoder_intermediate_token_weight: float = 0.5,
-        encoder_l1_weight: float = 2.5, encoder_gsiou_weight: float = 1.0,
         decoder_token_weight: float = 1.0, decoder_l1_weight: float = 5.0,
         decoder_gsiou_weight: float = 2.0, decoder_auxiliary_weight: float = 1.0,
-        no_object_weight: float = 0.1, token_negative_ratio: float = 3.0,
+        no_object_weight: float = 0.1,
         gsiou_gamma: float = -3.0, gsiou_kappa: float = 16.0,
     ) -> None:
         super().__init__()
         self.matcher, self.image_size = matcher, image_size
         weights = {
-            "encoder_token_weight": encoder_token_weight,
-            "encoder_intermediate_token_weight": encoder_intermediate_token_weight,
-            "encoder_l1_weight": encoder_l1_weight, "encoder_gsiou_weight": encoder_gsiou_weight,
             "decoder_token_weight": decoder_token_weight, "decoder_l1_weight": decoder_l1_weight,
             "decoder_gsiou_weight": decoder_gsiou_weight,
             "decoder_auxiliary_weight": decoder_auxiliary_weight,
-            "no_object_weight": no_object_weight, "token_negative_ratio": token_negative_ratio,
+            "no_object_weight": no_object_weight,
         }
         for name, value in weights.items():
             if not math.isfinite(value) or value < 0:
@@ -64,9 +57,9 @@ class SetCriterion(nn.Module):
 
     def _token_loss(
         self, outputs: dict[str, torch.Tensor], token_targets: list[torch.Tensor],
-        indices: list[tuple[torch.Tensor, torch.Tensor]], *, decoder: bool = False,
+        indices: list[tuple[torch.Tensor, torch.Tensor]],
     ) -> torch.Tensor:
-        """Mine encoder hard negatives; supervise all unmatched decoder queries."""
+        """Supervise matched phrases and unmatched no-object queries."""
         logits, query_mask = outputs["pred_token_logits"], outputs["query_mask"]
         log_probability = logits.float().log_softmax(dim=-1)
         losses: list[torch.Tensor] = []
@@ -83,20 +76,12 @@ class SetCriterion(nn.Module):
             if not unmatched.numel():
                 continue
             negative = -log_probability[batch_index, unmatched, -1]
-            if decoder:
-                denominator += self.no_object_weight * unmatched.numel()
-            else:
-                count = min(unmatched.numel(), math.ceil(self.token_negative_ratio * max(1, source.numel())))
-                if not count:
-                    continue
-                negative = negative.topk(count).values
+            denominator += self.no_object_weight * unmatched.numel()
             losses.append(self.no_object_weight * negative)
         if not losses:
             return logits[..., -1].float().sum() * 0.0
-        combined = torch.cat(losses)
-        if not decoder:
-            return combined.mean()
-        return combined.sum() / denominator if denominator else combined.sum() * 0.0
+        combined = torch.cat(losses).sum()
+        return combined / denominator if denominator else combined * 0.0
 
     def _box_losses(
         self, outputs: dict[str, torch.Tensor], targets: list[dict[str, Any]],
@@ -121,70 +106,37 @@ class SetCriterion(nn.Module):
 
     def _compute_set_losses(
         self, outputs: dict[str, torch.Tensor], targets: list[dict[str, Any]],
-        token_targets: list[torch.Tensor], prefix: str, *, decoder: bool = False,
+        token_targets: list[torch.Tensor], prefix: str,
     ) -> tuple[dict[str, torch.Tensor], list[tuple[torch.Tensor, torch.Tensor]]]:
         indices = self.matcher(outputs, targets, token_targets)
         l1, gsiou = self._box_losses(outputs, targets, indices)
         losses = {f"{prefix}l1": l1, f"{prefix}gsiou": gsiou}
-        losses[f"{prefix}token"] = self._token_loss(outputs, token_targets, indices, decoder=decoder)
+        losses[f"{prefix}token"] = self._token_loss(outputs, token_targets, indices)
         return losses, indices
-
-    @staticmethod
-    def _zero(outputs: dict[str, Any]) -> torch.Tensor:
-        return outputs["encoder_outputs"]["pred_boxes"].sum() * 0.0
 
     def forward(
         self, outputs: dict[str, Any], targets: list[dict[str, Any]], *,
         loss_scales: LossScales | Mapping[str, float] | None = None,
-        auxiliary_scale: float | None = None, return_matches: bool = False,
+        return_matches: bool = False,
     ) -> dict[str, Any]:
         scales = loss_scales if isinstance(loss_scales, LossScales) else LossScales.from_mapping(loss_scales)
-        if auxiliary_scale is not None:
-            if auxiliary_scale < 0 or not math.isfinite(auxiliary_scale):
-                raise ValueError("auxiliary_scale must be finite and non-negative.")
-            scales = replace(scales, auxiliary=scales.auxiliary * auxiliary_scale)
-        if scales.encoder == 0 and scales.decoder == 0:
-            raise ValueError("At least one of encoder or decoder loss scales must be positive.")
         token_targets = build_batch_token_targets(targets, outputs["text_offsets"], outputs["valid_token_mask"])
-        losses: dict[str, Any] = {}
-        matches = {}
-        encoder_total = decoder_total = self._zero(outputs)
-        if scales.encoder > 0:
-            encoder = outputs["encoder_outputs"]
-            encoder_losses, indices = self._compute_set_losses(encoder, targets, token_targets, "encoder_")
-            losses.update(encoder_losses)
-            matches["encoder"] = indices
-            intermediate_total = self._zero(outputs)
-            for index, layer_output in enumerate(outputs.get("encoder_grounding_aux", [])):
-                key = f"encoder_layer_{index}_token"
-                losses[key] = self._token_loss(layer_output, token_targets, indices)
-                intermediate_total = intermediate_total + self.encoder_intermediate_token_weight * losses[key]
-            encoder_total = scales.encoder * (
-                self.encoder_token_weight * losses["encoder_token"] + intermediate_total
-                + self.encoder_l1_weight * losses["encoder_l1"]
-                + self.encoder_gsiou_weight * losses["encoder_gsiou"]
+        losses, indices = self._compute_set_losses(outputs, targets, token_targets, "decoder_")
+        total = (
+            scales.decoder_token * self.decoder_token_weight * losses["decoder_token"]
+            + scales.decoder_l1 * self.decoder_l1_weight * losses["decoder_l1"]
+            + scales.decoder_gsiou * self.decoder_gsiou_weight * losses["decoder_gsiou"]
+        )
+        for index, auxiliary in enumerate(outputs.get("aux_outputs", [])):
+            prefix = f"aux_{index}_"
+            auxiliary_losses, _ = self._compute_set_losses(auxiliary, targets, token_targets, prefix)
+            losses.update(auxiliary_losses)
+            total = total + scales.auxiliary * self.decoder_auxiliary_weight * (
+                scales.decoder_token * self.decoder_token_weight * losses[prefix + "token"]
+                + scales.decoder_l1 * self.decoder_l1_weight * losses[prefix + "l1"]
+                + scales.decoder_gsiou * self.decoder_gsiou_weight * losses[prefix + "gsiou"]
             )
-        if scales.decoder > 0:
-            if not all(k in outputs for k in ("pred_boxes", "pred_token_logits", "query_mask")):
-                raise ValueError("Decoder losses were requested from encoder-only outputs.")
-            decoder_losses, indices = self._compute_set_losses(outputs, targets, token_targets, "decoder_", decoder=True)
-            losses.update(decoder_losses)
-            matches["decoder"] = indices
-            decoder_total = scales.decoder * (
-                scales.decoder_token * self.decoder_token_weight * losses["decoder_token"]
-                + scales.decoder_l1 * self.decoder_l1_weight * losses["decoder_l1"]
-                + scales.decoder_gsiou * self.decoder_gsiou_weight * losses["decoder_gsiou"]
-            )
-            for index, auxiliary in enumerate(outputs.get("aux_outputs", [])):
-                prefix = f"aux_{index}_"
-                auxiliary_losses, _ = self._compute_set_losses(auxiliary, targets, token_targets, prefix, decoder=True)
-                losses.update(auxiliary_losses)
-                decoder_total = decoder_total + scales.decoder * scales.auxiliary * self.decoder_auxiliary_weight * (
-                    scales.decoder_token * self.decoder_token_weight * losses[prefix + "token"]
-                    + scales.decoder_l1 * self.decoder_l1_weight * losses[prefix + "l1"]
-                    + scales.decoder_gsiou * self.decoder_gsiou_weight * losses[prefix + "gsiou"]
-                )
-        losses.update(loss_encoder_total=encoder_total, loss_decoder_total=decoder_total, loss_total=encoder_total + decoder_total)
+        losses["loss_total"] = total
         if return_matches:
-            losses["_matches"] = matches
+            losses["_matches"] = {"decoder": indices}
         return losses

@@ -8,7 +8,7 @@ from typing import Any
 
 from torch.utils.data import DataLoader
 
-from .config import ConfigError, get
+from .config import get
 from .data.collate import collate_grounding_batch
 from .data.dataset import GroundingChipDataset
 from .data.holdout import assert_test_disjoint, check_checkpoint_split, partition_training_records
@@ -152,8 +152,6 @@ def build_model(config: dict[str, Any]) -> MDETRGv2:
 
 
 def build_criterion(config: dict[str, Any]) -> SetCriterion:
-    if get(config, "loss.weights.encoder_intermediate_token_total") is not None:
-        raise ConfigError("Use loss.weights.encoder_intermediate_token, a per-layer weight.")
     image_size = int(get(config, "data.image_size", 704))
     gamma, kappa = float(get(config, "loss.gsiou.gamma", -3.0)), float(get(config, "loss.gsiou.kappa", 16.0))
     matcher = HungarianMatcher(
@@ -163,15 +161,10 @@ def build_criterion(config: dict[str, Any]) -> SetCriterion:
     )
     return SetCriterion(
         matcher, image_size=image_size,
-        encoder_token_weight=float(get(config, "loss.weights.encoder_token", 2.0)),
-        encoder_intermediate_token_weight=float(get(config, "loss.weights.encoder_intermediate_token", 0.5)),
-        encoder_l1_weight=float(get(config, "loss.weights.encoder_l1", 2.5)),
-        encoder_gsiou_weight=float(get(config, "loss.weights.encoder_gsiou", 1.0)),
         decoder_token_weight=float(get(config, "loss.weights.decoder_token", 1.0)),
         decoder_l1_weight=float(get(config, "loss.weights.decoder_l1", 5.0)),
         decoder_gsiou_weight=float(get(config, "loss.weights.decoder_gsiou", 2.0)),
         decoder_auxiliary_weight=float(get(config, "loss.weights.decoder_auxiliary", 1.0)),
         no_object_weight=float(get(config, "loss.no_object_weight", 0.1)),
-        token_negative_ratio=float(get(config, "loss.encoder_token_negative_ratio", 3.0)),
         gsiou_gamma=gamma, gsiou_kappa=kappa,
     )

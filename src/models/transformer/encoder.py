@@ -1,10 +1,7 @@
-"""Encode multiscale visual memory with progressive predicted-phrase fusion. Expose final and
-intermediate grounding outputs for supervision.
-"""
+"""Encode multiscale visual memory with progressive predicted-phrase fusion."""
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
 
 import torch
 from torch import nn
@@ -15,13 +12,6 @@ from ...ops import (
     OfficialMultiScaleDeformableAttention,
     RoPEKeyAwareMultiScaleDeformableAttention,
 )
-
-
-@dataclass
-class MultimodalEncoderOutput:
-    memory: torch.Tensor
-    grounding_logits: torch.Tensor
-    intermediate_grounding_logits: list[torch.Tensor]
 
 
 class EncoderLayer(nn.Module):
@@ -85,7 +75,7 @@ class EncoderLayer(nn.Module):
         memory_padding_mask: torch.Tensor,
         text_tokens: torch.Tensor,
         valid_token_mask: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         positioned = self.position(memory, base_coordinates)
         common = dict(
             query=positioned,
@@ -113,7 +103,7 @@ class EncoderLayer(nn.Module):
         ff = self.linear2(self.dropout(self.activation(self.linear1(memory))))
         memory = self.norm_ffn(memory + self.dropout(ff))
         memory = memory * dense_query_mask.unsqueeze(-1).to(memory.dtype)
-        return memory, grounding.logits
+        return memory
 
 
 class DeformableMultimodalEncoder(nn.Module):
@@ -166,10 +156,9 @@ class DeformableMultimodalEncoder(nn.Module):
         memory_padding_mask: torch.Tensor,
         text_tokens: torch.Tensor,
         valid_token_mask: torch.Tensor,
-    ) -> MultimodalEncoderOutput:
-        layer_logits: list[torch.Tensor] = []
+    ) -> torch.Tensor:
         for layer in self.layers:
-            memory, grounding_logits = layer(
+            memory = layer(
                 memory,
                 base_coordinates=base_coordinates,
                 reference_points=reference_points,
@@ -180,10 +169,4 @@ class DeformableMultimodalEncoder(nn.Module):
                 text_tokens=text_tokens,
                 valid_token_mask=valid_token_mask,
             )
-            layer_logits.append(grounding_logits)
-
-        return MultimodalEncoderOutput(
-            memory=memory,
-            grounding_logits=layer_logits[-1],
-            intermediate_grounding_logits=layer_logits[:-1],
-        )
+        return memory

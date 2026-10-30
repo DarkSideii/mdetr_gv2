@@ -10,7 +10,6 @@ from torch import nn
 from ..data.collate import NestedTensor
 from .backbone import CSPDarknetBackbone
 from .fusion import VisualPAN
-from .heads import EncoderBoxHead
 from .text import FrozenCLIPTextEncoder
 from .transformer import LearnedPointDecoder, DeformableMultimodalEncoder
 from .transformer.multiscale import flatten_multiscale
@@ -75,7 +74,6 @@ class MDETRGv2(nn.Module):
             rope_base=rope_base,
             rope_scale=rope_scale,
         )
-        self.proposal_head = EncoderBoxHead(d_model)
         self.decoder = LearnedPointDecoder(
             num_queries=num_queries,
             d_model=d_model,
@@ -93,11 +91,13 @@ class MDETRGv2(nn.Module):
     def load_checkpoint_weights(
         self, checkpoint: dict[str, Any], *, allow_encoder_pretrain: bool = False,
     ) -> None:
-        """Strictly restore this decoder, or transfer only a Phase 1 encoder."""
+        """Restore current weights or transfer the encoder from a legacy Phase 1 checkpoint."""
         state = checkpoint["model"]
         if allow_encoder_pretrain and checkpoint.get("phase") == "encoder_pretrain":
             current = self.state_dict()
-            encoder = {key: value for key, value in state.items() if not key.startswith("decoder.")}
+            # The legacy proposal head was removed; all remaining encoder weights must match.
+            encoder = {key: value for key, value in state.items()
+                       if not key.startswith(("decoder.", "proposal_head."))}
             expected = {key for key in current if not key.startswith("decoder.")}
             missing, unexpected = expected - encoder.keys(), encoder.keys() - expected
             if missing or unexpected:
@@ -140,61 +140,18 @@ class MDETRGv2(nn.Module):
             text_tokens=text.token_features,
             valid_token_mask=text.valid_token_mask,
         )
-        proposal_boxes = self.proposal_head(
-            encoded.memory,
-            multiscale.base_coordinates,
-        )
-        dense_query_mask = ~multiscale.padding_mask
-
         return {
             "text": text,
             "multiscale": multiscale,
-            "memory": encoded.memory,
-            "grounding_logits": encoded.grounding_logits,
-            "intermediate_grounding_logits": encoded.intermediate_grounding_logits,
-            "proposal_boxes": proposal_boxes,
-            "dense_query_mask": dense_query_mask,
+            "memory": encoded,
         }
-
-    @staticmethod
-    def _encoder_public_outputs(state: dict[str, Any]) -> dict[str, Any]:
-        text = state["text"]
-        return {
-            "encoder_outputs": {
-                "pred_boxes": state["proposal_boxes"],
-                "pred_token_logits": state["grounding_logits"],
-                "query_mask": state["dense_query_mask"],
-            },
-            "encoder_grounding_aux": [
-                {
-                    "pred_token_logits": logits,
-                    "query_mask": state["dense_query_mask"],
-                }
-                for logits in state["intermediate_grounding_logits"]
-            ],
-            "text_offsets": text.offsets,
-            "valid_token_mask": text.valid_token_mask,
-            "text_attention_mask": text.attention_mask,
-        }
-
-    def forward_encoder(
-        self,
-        samples: NestedTensor,
-        captions: list[str],
-    ) -> dict[str, Any]:
-        """Run only the visual/text path, multimodal encoder, and dense heads."""
-        return self._encoder_public_outputs(self._encode(samples, captions))
 
     def forward(
         self,
         samples: NestedTensor,
         captions: list[str],
-        *,
-        encoder_only: bool = False,
     ) -> dict[str, Any]:
         state = self._encode(samples, captions)
-        if encoder_only:
-            return self._encoder_public_outputs(state)
         text = state["text"]
         multiscale = state["multiscale"]
         memory = state["memory"]
@@ -223,14 +180,13 @@ class MDETRGv2(nn.Module):
             )
         ]
 
-        outputs = self._encoder_public_outputs(state)
-        outputs.update(
-            {
-                "pred_boxes": decoded.boxes[-1],
-                "pred_token_logits": decoded.grounding_logits[-1],
-                "query_mask": queries.query_mask,
-                "aux_outputs": aux_outputs,
-            }
-        )
-        outputs["initial_reference_points"] = decoded.initial_reference_points
-        return outputs
+        return {
+            "pred_boxes": decoded.boxes[-1],
+            "pred_token_logits": decoded.grounding_logits[-1],
+            "query_mask": queries.query_mask,
+            "aux_outputs": aux_outputs,
+            "text_offsets": text.offsets,
+            "valid_token_mask": text.valid_token_mask,
+            "text_attention_mask": text.attention_mask,
+            "initial_reference_points": decoded.initial_reference_points,
+        }

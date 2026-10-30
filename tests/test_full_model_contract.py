@@ -10,8 +10,7 @@ from conftest import batch, criterion, make_model, source_module
 
 def test_image_caption_only_forward(modules):
     parameters = inspect.signature(modules.model.MDETRGv2.forward).parameters
-    assert list(parameters) == ['self', 'samples', 'captions', 'encoder_only']
-    assert parameters['encoder_only'].default is False
+    assert list(parameters) == ['self', 'samples', 'captions']
     assert 'targets' not in inspect.signature(modules.post.postprocess_open_vocabulary).parameters
     assert 'classes' not in inspect.signature(modules.post.postprocess_open_vocabulary).parameters
     model = make_model(modules, num_queries=11)
@@ -19,9 +18,9 @@ def test_image_caption_only_forward(modules):
     out = model(samples, captions)
     losses = criterion(modules)(out, targets)
     assert torch.isfinite(losses['loss_total'])
-    assert 'pred_objectness' not in out and 'pred_objectness' not in out['encoder_outputs']
+    assert 'pred_objectness' not in out and 'encoder_outputs' not in out
     losses['loss_total'].backward()
-    assert model.proposal_head.box.layers[-1].weight.grad is not None
+    assert model.decoder.box_heads[0].layers[-1].weight.grad is not None
 
 
 @pytest.mark.parametrize('mode', ['reference_rope', 'sine_2d'])

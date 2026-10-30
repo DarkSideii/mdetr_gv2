@@ -161,17 +161,6 @@ def validate_config(config: dict[str, Any]) -> None:
     if rope_base <= 1.0 or rope_scale <= 0:
         raise ConfigError("RoPE base must be > 1 and RoPE scale must be positive.")
 
-    token_negative_ratio = float(get(config, "loss.encoder_token_negative_ratio", 3.0))
-    if token_negative_ratio < 0:
-        raise ConfigError("loss.encoder_token_negative_ratio must be non-negative.")
-
-    if get(config, "loss.weights.encoder_intermediate_token_total") is not None:
-        raise ConfigError(
-            "loss.weights.encoder_intermediate_token_total is obsolete; use "
-            "loss.weights.encoder_intermediate_token, a weight PER intermediate "
-            "encoder layer, not a shared total."
-        )
-
     obsolete_keys = (
         "loss.weights.objectness",
         "loss.weights.l1",
@@ -184,11 +173,21 @@ def validate_config(config: dict[str, Any]) -> None:
         if get(config, key) is not None:
             raise ConfigError(f"{key} is obsolete; use the phase-aware loss/training keys.")
 
-    for key in (
+    removed_encoder_keys = (
+        "loss.encoder_token_negative_ratio",
         "loss.weights.encoder_token",
         "loss.weights.encoder_intermediate_token",
         "loss.weights.encoder_l1",
         "loss.weights.encoder_gsiou",
+        "training.phases.encoder_pretrain",
+        "training.phases.joint.encoder_loss_scale",
+        "training.phases.localization.encoder_loss_scale",
+    )
+    for key in removed_encoder_keys:
+        if get(config, key) is not None:
+            raise ConfigError(f"Remove {key}; encoder auxiliary supervision is no longer used.")
+
+    for key in (
         "loss.weights.decoder_token",
         "loss.weights.decoder_l1",
         "loss.weights.decoder_gsiou",
@@ -209,7 +208,6 @@ def validate_config(config: dict[str, Any]) -> None:
         )
 
     phase_defaults = {
-        "encoder_pretrain": 200,
         "joint": 100,
         "localization": 10,
     }
@@ -220,7 +218,7 @@ def validate_config(config: dict[str, Any]) -> None:
     if unknown:
         raise ConfigError(
             f"Unsupported training phases: {', '.join(sorted(map(str, unknown)))}. "
-            "Use encoder_pretrain, joint, and optional localization; decoder_handoff was removed."
+            "Use joint and optional localization."
         )
     for name, default in phase_defaults.items():
         values = phases.get(name, {})
@@ -262,14 +260,11 @@ def validate_config(config: dict[str, Any]) -> None:
     # build_scheduler() validates it against that phase's epoch count.
 
     phase_scale_keys = (
-        "training.phases.encoder_pretrain.encoder_lr_scale",
         "training.phases.joint.encoder_lr_scale",
         "training.phases.joint.decoder_lr_scale",
-        "training.phases.joint.encoder_loss_scale",
         "training.phases.joint.auxiliary_scale",
         "training.phases.localization.encoder_lr_scale",
         "training.phases.localization.decoder_lr_scale",
-        "training.phases.localization.encoder_loss_scale",
         "training.phases.localization.decoder_token_scale",
         "training.phases.localization.decoder_l1_scale",
         "training.phases.localization.decoder_gsiou_scale",

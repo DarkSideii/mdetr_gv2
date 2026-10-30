@@ -1,4 +1,4 @@
-"""Prediction MLPs and dense encoder box supervision."""
+"""Prediction MLPs for decoder bounding boxes."""
 from __future__ import annotations
 
 import torch
@@ -20,19 +20,3 @@ class MLP(nn.Module):
             if index + 1 < len(self.layers):
                 x = torch.relu(x)
         return x
-
-
-class EncoderBoxHead(nn.Module):
-    """Coarse boxes for encoder matching; not decoder query initialization."""
-
-    def __init__(self, d_model: int) -> None:
-        super().__init__()
-        self.box = MLP(d_model, d_model, 4, 3)
-        nn.init.zeros_(self.box.layers[-1].weight)
-        nn.init.zeros_(self.box.layers[-1].bias)
-
-    def forward(self, memory: torch.Tensor, base_coordinates: torch.Tensor) -> torch.Tensor:
-        raw = self.box(memory)
-        xy = base_coordinates.clamp(1e-5, 1 - 1e-5)
-        centers = torch.sigmoid(torch.log(xy / (1 - xy)) + raw[..., :2])
-        return torch.cat((centers, raw[..., 2:].sigmoid()), dim=-1)
