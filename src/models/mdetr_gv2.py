@@ -155,6 +155,7 @@ class MDETRGv2(nn.Module):
             "encoder_outputs": {
                 "pred_token_logits": state["grounding_logits"],
                 "query_mask": state["dense_query_mask"],
+                "spatial_coordinates": state["multiscale"].base_coordinates,
             },
             "encoder_grounding_aux": [
                 {"pred_token_logits": logits, "query_mask": state["dense_query_mask"]}

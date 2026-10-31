@@ -64,6 +64,7 @@ class SetCriterion(nn.Module):
     def _token_loss(
         self, outputs: dict[str, torch.Tensor], token_targets: list[torch.Tensor],
         indices: list[tuple[torch.Tensor, torch.Tensor]], *, decoder: bool = False,
+        background_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Use hard negatives for dense encoder tokens and all decoder no-object queries."""
         logits, query_mask = outputs["pred_token_logits"], outputs["query_mask"]
@@ -76,7 +77,7 @@ class SetCriterion(nn.Module):
                 positive = log_probability[batch_index, source, :-1].masked_fill(~masks, -torch.inf)
                 losses.append(-torch.logsumexp(positive, dim=-1))
                 denominator += source.numel()
-            unmatched_mask = query_mask[batch_index].clone()
+            unmatched_mask = (query_mask if background_mask is None else background_mask)[batch_index].clone()
             unmatched_mask[source] = False
             unmatched = torch.nonzero(unmatched_mask, as_tuple=False).flatten()
             if not unmatched.numel():
@@ -143,13 +144,17 @@ class SetCriterion(nn.Module):
         encoder_total = decoder_total = zero
         if scales.encoder > 0:
             encoder = outputs["encoder_outputs"]
-            indices = match_encoder_tokens(encoder, token_targets)
-            losses["encoder_token"] = self._token_loss(encoder, token_targets, indices)
+            indices, background_mask = match_encoder_tokens(encoder, targets, token_targets)
+            losses["encoder_token"] = self._token_loss(
+                encoder, token_targets, indices, background_mask=background_mask,
+            )
             matches["encoder"] = indices
             intermediate_total = zero
             for index, auxiliary in enumerate(outputs["encoder_grounding_aux"]):
                 key = f"encoder_layer_{index}_token"
-                losses[key] = self._token_loss(auxiliary, token_targets, indices)
+                losses[key] = self._token_loss(
+                    auxiliary, token_targets, indices, background_mask=background_mask,
+                )
                 intermediate_total = intermediate_total + self.encoder_intermediate_token_weight * losses[key]
             encoder_total = scales.encoder * (
                 self.encoder_token_weight * losses["encoder_token"] + intermediate_total

@@ -155,12 +155,38 @@ def _aligned_box_iou(predicted_cxcywh: torch.Tensor, target_cxcywh: torch.Tensor
     return pairwise.diagonal()
 
 
-def _add_encoder_metrics(accumulator, *, outputs, token_targets, valid_token_mask, indices):
+def _add_encoder_metrics(accumulator, *, outputs, targets, token_targets, valid_token_mask, indices):
     probabilities = _token_probabilities(outputs["pred_token_logits"], valid_token_mask)
     for b, (source, destination) in enumerate(indices):
         if source.numel():
             mass, _ = _matched_span_values(probabilities, token_targets, b, source, destination)
             accumulator.add_sum("encoder_span_mass", mass.sum(), mass.numel())
+
+        active = torch.nonzero(outputs["query_mask"][b], as_tuple=False).flatten()
+        if not active.numel() or not len(targets[b]["boxes"]):
+            continue
+        points = outputs["spatial_coordinates"][b, active].float()
+        boxes = targets[b]["boxes"].to(device=points.device, dtype=points.dtype)
+        phrase_masks = token_targets[b].to(device=points.device, dtype=probabilities.dtype)
+        scores = probabilities[b, active]
+
+        nearest = torch.cdist(boxes[:, :2], points).argmin(-1)
+        center_mass = (scores[nearest] * phrase_masks).sum(-1)
+        accumulator.add_sum("encoder_gt_span_mass", center_mass.sum(), center_mass.numel())
+
+        inside = ((points[:, None, :] - boxes[None, :, :2]).abs() <= boxes[None, :, 2:] / 2).all(-1)
+        spans, assignments = torch.unique(phrase_masks, dim=0, return_inverse=True)
+        for group, span in enumerate(spans):
+            member_boxes = boxes[assignments == group]
+            region = inside[:, assignments == group].any(-1)
+            if not region.any():
+                overflow = ((points[:, None, :] - member_boxes[None, :, :2]).abs()
+                            - member_boxes[None, :, 2:] / 2).clamp_min(0)
+                region[overflow.square().sum(-1).min(-1).values.argmin()] = True
+            phrase_scores = scores @ span
+            accumulator.add("encoder_spatial_pointing", region[phrase_scores.argmax()].float())
+            if (~region).any():
+                accumulator.add("encoder_spatial_gap", phrase_scores[region].mean() - phrase_scores[~region].mean())
 
 
 def _grounding_scores(outputs, valid_token_mask):
@@ -199,8 +225,8 @@ def _collect_batch_metrics(accumulator, *, outputs, targets, criterion, iou_thre
     token_targets = build_batch_token_targets(targets, outputs["text_offsets"], outputs["valid_token_mask"])
     encoder = outputs["encoder_outputs"]
     encoder_matches = (matches["encoder"] if matches and "encoder" in matches
-                       else match_encoder_tokens(encoder, token_targets))
-    _add_encoder_metrics(accumulator, outputs=encoder, token_targets=token_targets,
+                       else match_encoder_tokens(encoder, targets, token_targets)[0])
+    _add_encoder_metrics(accumulator, outputs=encoder, targets=targets, token_targets=token_targets,
                          valid_token_mask=outputs["valid_token_mask"], indices=encoder_matches)
     if "pred_boxes" in outputs:
         indices = (matches["decoder"] if matches and "decoder" in matches
@@ -250,11 +276,12 @@ def _metric_line(label, metrics, keys):
 def _phase_metric_lines(metrics, phase) -> list[str]:
     decoder = ["decoder_box_iou", "decoder_span_mass", "decoder_grounded_recall"]
     decoder_losses = ["val_decoder_token", "val_decoder_l1", "val_decoder_gsiou"]
+    encoder = ["encoder_span_mass", "encoder_gt_span_mass", "encoder_spatial_pointing", "encoder_spatial_gap"]
     if phase.name == "encoder_pretrain":
-        groups = [("encoder", ["encoder_span_mass"]), ("encoder losses", ["val_encoder_token"])]
+        groups = [("encoder", encoder), ("encoder losses", ["val_encoder_token"])]
     else:
         groups = [("losses", ["val_encoder_token", *decoder_losses]),
-                  ("encoder", ["encoder_span_mass"]), ("decoder", decoder),
+                  ("encoder", encoder), ("decoder", decoder),
                   ("COCO HBB", ["AP", "AP50", "AP75", "APS", "APM", "APL"]),
                   ("final detections", ["detection_recall@100"])]
     return [line for label, keys in groups if (line := _metric_line(label, metrics, keys)) is not None]
@@ -270,7 +297,8 @@ def _primary_metric(metrics, phase) -> tuple[str, float]:
 def _reported_metrics(metrics, phase) -> dict[str, float]:
     if phase.name != "encoder_pretrain":
         return dict(metrics)
-    keys = ["val_loss", "encoder_span_mass", *(key for key in metrics if key.startswith("val_encoder_"))]
+    keys = ["val_loss", "encoder_span_mass", "encoder_gt_span_mass", "encoder_spatial_pointing",
+            "encoder_spatial_gap", *(key for key in metrics if key.startswith("val_encoder_"))]
     return {key: metrics[key] for key in keys if key in metrics}
 
 
