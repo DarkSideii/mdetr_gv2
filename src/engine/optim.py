@@ -173,6 +173,27 @@ class WarmupCosinePhaseScheduler:
         self.refresh()
 
 
+class ConstantPhaseScheduler(WarmupCosinePhaseScheduler):
+    """Keep the learning rate constant after optional warmup."""
+
+    def __init__(self, optimizer: torch.optim.Optimizer, *, total_steps: int, warmup_steps: int) -> None:
+        super().__init__(optimizer, total_steps=total_steps, warmup_steps=warmup_steps, min_lr_ratio=1.0)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"type": "constant", "total_steps": self.total_steps,
+                "warmup_steps": self.warmup_steps, "step_count": self.step_count}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if state.get("type") != "constant":
+            raise ValueError("Cannot load a non-constant state into the constant scheduler.")
+        total, warmup, count = state["total_steps"], state["warmup_steps"], state["step_count"]
+        if (any(type(value) is not int for value in (total, warmup, count))
+                or total <= 0 or warmup < 0 or count < 0):
+            raise ValueError("Invalid constant scheduler state.")
+        self.total_steps, self.warmup_steps, self.step_count = total, warmup, count
+        self.refresh()
+
+
 def _validate_step_schedule(
     total_steps: int, warmup_steps: int, drop_step: int,
     steps_per_epoch: int, gamma: float,
@@ -287,8 +308,10 @@ def build_scheduler(
             warmup_steps=warmup_steps,
             min_lr_ratio=min_lr_ratio,
         )
+    if scheduler_type == "constant":
+        return ConstantPhaseScheduler(optimizer, total_steps=total_steps, warmup_steps=warmup_steps)
     if scheduler_type != "step":
-        raise ValueError("scheduler.type must be 'cosine' or 'step'.")
+        raise ValueError("scheduler.type must be 'constant', 'cosine' or 'step'.")
     if (
         isinstance(steps_per_epoch, bool) or not isinstance(steps_per_epoch, int)
         or steps_per_epoch <= 0

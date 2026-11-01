@@ -235,8 +235,8 @@ def validate_config(config: dict[str, Any]) -> None:
     scheduler = get(config, "scheduler", {})
     if not isinstance(scheduler, dict):
         raise ConfigError("scheduler must be a mapping.")
-    if str(scheduler.get("type", "step")).casefold() not in {"cosine", "step"}:
-        raise ConfigError("scheduler.type must be 'cosine' or 'step'.")
+    if str(scheduler.get("type", "step")).casefold() not in {"constant", "cosine", "step"}:
+        raise ConfigError("scheduler.type must be 'constant', 'cosine' or 'step'.")
     for key, default, lower, upper, strict_upper in (
         ("warmup_fraction", 0.0, 0.0, 1.0, True),
         ("min_lr_ratio", 0.01, 0.0, 1.0, False),

@@ -23,7 +23,7 @@ from ..losses.criterion import LossScales, SetCriterion
 from ..losses.matcher import match_encoder_tokens
 from ..utils import move_targets_to_device
 from .evaluator import CocoHBBAccumulator
-from .optim import WarmupStepPhaseScheduler, build_optimizer, build_scheduler
+from .optim import ConstantPhaseScheduler, WarmupStepPhaseScheduler, build_optimizer, build_scheduler
 
 PHASE_NAMES = ("encoder_pretrain", "joint", "localization")
 _PHASE_LABELS = {
@@ -412,6 +412,8 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
     if isinstance(scheduler, WarmupStepPhaseScheduler):
         print(f"scheduler: step | warmup_updates={scheduler.warmup_steps} | LR x{scheduler.gamma:g} "
               f"from epoch {scheduler.drop_step // scheduler.steps_per_epoch + 1} (one drop)")
+    elif isinstance(scheduler, ConstantPhaseScheduler):
+        print(f"scheduler: constant | warmup_updates={scheduler.warmup_steps}")
     else:
         print(f"scheduler: cosine | warmup_updates={scheduler.warmup_steps} | min_lr_ratio={scheduler.min_lr_ratio:g}")
     if resume_checkpoint is not None:
