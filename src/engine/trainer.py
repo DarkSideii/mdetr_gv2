@@ -16,12 +16,10 @@ from torch.utils.data import DataLoader
 
 from ..config import get
 from ..data.holdout import check_checkpoint_split, training_split_metadata
-from ..data.ontologies import get_ontology
 from ..data.phrase_token_targets import build_batch_token_targets
 from ..losses.box_ops import box_cxcywh_to_xyxy, box_iou
 from ..losses.criterion import LossScales, SetCriterion
 from ..losses.matcher import match_encoder_tokens
-from ..postprocess import box_token_probabilities
 from ..utils import move_targets_to_device
 from .evaluator import CocoHBBAccumulator
 from .optim import ConstantPhaseScheduler, WarmupStepPhaseScheduler, build_optimizer, build_scheduler
@@ -142,12 +140,10 @@ def _token_probabilities(logits: torch.Tensor, valid_token_mask: torch.Tensor) -
     return torch.cat((tokens, logits[..., -1:]), -1).float().softmax(-1)[..., :-1]
 
 
-def _matched_span_values(probabilities, token_targets, batch_index, source_indices, target_indices):
+def _matched_span_mass(probabilities, token_targets, batch_index, source_indices, target_indices):
     masks = token_targets[batch_index][target_indices].to(probabilities.device, dtype=torch.bool)
     selected = probabilities[batch_index, source_indices]
-    mass = (selected * masks.to(selected.dtype)).sum(-1)
-    hit = masks.gather(1, selected.argmax(-1).unsqueeze(1)).squeeze(1)
-    return mass, hit
+    return (selected * masks.to(selected.dtype)).sum(-1)
 
 
 def _aligned_box_iou(predicted_cxcywh: torch.Tensor, target_cxcywh: torch.Tensor) -> torch.Tensor:
@@ -160,7 +156,7 @@ def _add_encoder_metrics(accumulator, *, outputs, targets, token_targets, valid_
     probabilities = _token_probabilities(outputs["pred_token_logits"], valid_token_mask)
     for b, (source, destination) in enumerate(indices):
         if source.numel():
-            mass, _ = _matched_span_values(probabilities, token_targets, b, source, destination)
+            mass = _matched_span_mass(probabilities, token_targets, b, source, destination)
             accumulator.add_sum(f"{prefix}_span_mass", mass.sum(), mass.numel())
 
         active = torch.nonzero(outputs["query_mask"][b], as_tuple=False).flatten()
@@ -200,8 +196,7 @@ def _add_decoder_metrics(accumulator, *, outputs, targets, decoder_indices):
         accumulator.add_sum("decoder_box_iou", iou.sum(), iou.numel())
 
 
-def _add_decoder_recalls(accumulator, *, outputs, targets, token_targets, probabilities, iou_threshold):
-    token_id = probabilities[..., :-1].argmax(-1)
+def _add_decoder_recall(accumulator, *, outputs, targets, iou_threshold):
     for b, target in enumerate(targets):
         n = len(target["boxes"])
         if not n:
@@ -209,10 +204,7 @@ def _add_decoder_recalls(accumulator, *, outputs, targets, token_targets, probab
         active = torch.nonzero(outputs["query_mask"][b], as_tuple=False).flatten()
         predicted = box_cxcywh_to_xyxy(outputs["pred_boxes"][b, active])
         iou, _ = box_iou(predicted, box_cxcywh_to_xyxy(target["boxes"].to(predicted.device)))
-        masks = token_targets[b].to(predicted.device, dtype=torch.bool)
-        token_hit = masks[:, token_id[b, active]].transpose(0, 1)
         accumulator.add_sum("decoder_box_recall", (iou >= iou_threshold).any(0).float().sum(), n)
-        accumulator.add_sum("grounded_recall", ((iou >= iou_threshold) & token_hit).any(0).float().sum(), n)
 
 
 def _collect_batch_metrics(accumulator, *, outputs, targets, criterion, iou_threshold,
@@ -231,12 +223,8 @@ def _collect_batch_metrics(accumulator, *, outputs, targets, criterion, iou_thre
     if "pred_boxes" in outputs:
         indices = (matches["decoder"] if matches and "decoder" in matches
                    else criterion.matcher(outputs, targets))
-        probabilities = box_token_probabilities(outputs)
         _add_decoder_metrics(accumulator, outputs=outputs, targets=targets, decoder_indices=indices)
-        _add_decoder_recalls(accumulator, outputs=outputs, targets=targets, token_targets=token_targets,
-                             probabilities=probabilities, iou_threshold=iou_threshold)
-        return probabilities
-    return None
+        _add_decoder_recall(accumulator, outputs=outputs, targets=targets, iou_threshold=iou_threshold)
 
 
 def _add_loss_metrics(accumulator, losses):
@@ -247,24 +235,23 @@ def _add_loss_metrics(accumulator, losses):
 
 @torch.no_grad()
 def validation_summary(model, criterion, loader, device, precision, phase, loss_scales, *,
-                       iou_threshold, image_size, ontology_classes) -> dict[str, float]:
+                       iou_threshold, image_size) -> dict[str, float]:
     model.eval()
     accumulator = _MetricAccumulator()
-    coco = (CocoHBBAccumulator(image_size=image_size, ontology_classes=ontology_classes,
-                               iou_threshold=iou_threshold) if phase.coco_eval else None)
+    coco = (CocoHBBAccumulator(image_size=image_size, iou_threshold=iou_threshold)
+            if phase.coco_eval else None)
     for samples, targets, captions in loader:
         samples, targets = samples.to(device), move_targets_to_device(targets, device)
         with _autocast_context(device, precision):
             outputs = model(samples, captions, encoder_only=not phase.run_decoder)
             losses = criterion(outputs, targets, loss_scales=loss_scales, return_matches=True)
         _add_loss_metrics(accumulator, losses)
-        token_probabilities = _collect_batch_metrics(
+        _collect_batch_metrics(
             accumulator, outputs=outputs, targets=targets, criterion=criterion,
             iou_threshold=iou_threshold, matches=losses.get("_matches"),
         )
         if coco is not None:
-            coco.update(outputs=outputs, targets=targets, captions=captions,
-                        token_probabilities=token_probabilities)
+            coco.update(outputs=outputs, targets=targets)
     metrics = accumulator.means()
     metrics["val_loss"] = metrics.get("val_loss_total", 0.0)
     if coco is not None:
@@ -288,9 +275,8 @@ def _phase_metric_lines(metrics, phase) -> list[str]:
     else:
         groups = [("losses", ["val_encoder_token", "val_pan_token", *decoder_losses]),
                   ("encoder", encoder), ("PAN", pan), ("decoder", decoder),
-                  ("COCO HBB", ["AP", "AP50", "AP75", "APS", "APM", "APL"]),
-                  ("final detections", ["grounded_recall", *[key for key in metrics
-                                                            if key.startswith("detection_recall@")]])]
+                  ("COCO HBB (class-agnostic)", ["AP", "AP50", "AP75", "APS", "APM", "APL"]),
+                  ("final detections", [key for key in metrics if key.startswith("detection_recall@")])]
     return [line for label, keys in groups if (line := _metric_line(label, metrics, keys)) is not None]
 
 
@@ -298,7 +284,7 @@ def _primary_metric(metrics, phase) -> tuple[str, float]:
     if not phase.coco_eval:
         return "val_loss", metrics["val_loss"]
     key = "AP75" if phase.name == "localization" else "AP"
-    return key, metrics[key]
+    return f"class_agnostic_{key}", metrics[key]
 
 
 def _reported_metrics(metrics, phase) -> dict[str, float]:
@@ -364,7 +350,7 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
         if resume_checkpoint.get("phase", phase.name) != phase.name:
             raise ValueError("Resume checkpoint belongs to a different phase.")
         expected_metric = ("val_loss" if not phase.coco_eval else
-                           "AP75" if phase.name == "localization" else "AP")
+                           "class_agnostic_AP75" if phase.name == "localization" else "class_agnostic_AP")
         if resume_checkpoint.get("primary_metric", {}).get("name") != expected_metric:
             raise ValueError("Resume checkpoint uses a different selection metric.")
         start_epoch = int(resume_checkpoint.get("phase_epoch", -1)) + 1
@@ -415,7 +401,6 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
     clip_norm, print_every = float(get(config, "training.gradient_clip_norm", 0.1)), int(get(config, "training.print_every", 20))
     threshold = float(get(config, "training.metrics.iou_threshold", 0.5))
     image_size = int(get(config, "data.image_size", 704))
-    ontology = get_ontology(str(get(config, "data.dataset_type")))
     print(f"\n{phase.label}\nepochs: {phase.epochs}\noutput: {phase_output}")
     if isinstance(scheduler, WarmupStepPhaseScheduler):
         print(f"scheduler: step | warmup_updates={scheduler.warmup_steps} | LR x{scheduler.gamma:g} "
@@ -479,8 +464,7 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
                 print(f"{phase.label} | Epoch {epoch + 1}/{phase.epochs} | Batch {batch_index + 1}/{len(train_loader)} "
                       f"| loss={running_loss / (batch_index + 1):.4f}")
         metrics = validation_summary(model, criterion, val_loader, device, precision, phase, loss_scales,
-                                     iou_threshold=threshold, image_size=image_size,
-                                     ontology_classes=ontology.classes)
+                                     iou_threshold=threshold, image_size=image_size)
         elapsed, train_mean = time.time() - epoch_start, running_loss / max(1, len(train_loader))
         primary_name, primary_value = _primary_metric(metrics, phase)
         reported = _reported_metrics(metrics, phase)

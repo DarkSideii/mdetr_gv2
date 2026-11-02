@@ -1,6 +1,6 @@
 # MDETR-Gv2 — learned queries
 
-Open-vocabulary horizontal-box detection with CSPDarknet/PAN, a CLIP text tower,
+Class-agnostic horizontal-box detection with CSPDarknet/PAN, a CLIP text tower,
 a multimodal deformable encoder, and a learned-query deformable RoPE decoder.
 This branch is learned-query-only. The dynamic-query baseline remains on `main`.
 
@@ -14,9 +14,9 @@ This branch is learned-query-only. The dynamic-query baseline remains on `main`.
 - The decoder reads only the fused spatial pyramid and predicts boxes and binary objectness.
 - Decoder Hungarian matching uses objectness, L1 and GSIoU, including auxiliary layers.
 
-There is no proposal selection or decoder text path. At inference, caption-token
-probabilities are pooled from the PAN map over a 3×3 grid inside each decoded box,
-across all three levels. Objectness weights the resulting grounding scores.
+There is no proposal selection, decoder text path, or box-to-phrase lookup.
+Detections contain boxes and objectness scores; caption-token supervision stays
+in the encoder/PAN.
 
 ## Configuration
 
@@ -56,8 +56,8 @@ remains an optional third phase.
 | Phase | CLI name | Epochs | LR × 0.1 | Best checkpoint |
 |---|---|---:|---|---|
 | 1 — Encoder token pretraining | `encoder_pretrain` | 200 | 181–200 | Lowest validation token loss |
-| 2 — Joint training | `joint` | 100 | 91–100 | Highest validation AP |
-| 3 — Optional localization | `localization` | 10 | 10 | Highest validation AP75 |
+| 2 — Joint training | `joint` | 100 | 91–100 | Highest class-agnostic validation AP |
+| 3 — Optional localization | `localization` | 10 | 10 | Highest class-agnostic validation AP75 |
 
 Use the original train/holdout split throughout. Joint training can initialize
 from `encoder_pretrain/checkpoint_best.pt`; encoder weights must match the
@@ -105,14 +105,16 @@ python -u evaluate.py --config configs/gv2_dota_learned.yaml \
 
 `val` is the fixed internal holdout. `test` is the original dataset `val/`,
 reserved for final evaluation. Test loading checks checkpoint split provenance;
-it does not recreate a training split. Scoring combines decoder objectness and
-box-aligned PAN phrase probabilities without NMS. COCO AP keeps maxDets=100;
-custom Recall@Q uses the configured query count and class-aware, one-to-one
-matching at IoU 0.5, not COCO AR. Encoder spatial metrics remain; `pan_span_mass`
-and `pan_spatial_pointing` check post-fusion grounding. Decoder IoU and box recall
-measure localization, while `grounded_recall` measures the assembled detections.
+it does not recreate a training split. Class-agnostic evaluation treats every
+annotated object as one foreground category and ranks boxes by objectness,
+without phrase assignment or NMS. COCO AP keeps its standard maxDets=100;
+custom Recall@Q uses the actual decoder query count and class-agnostic, one-to-one
+matching at the configured IoU threshold (default 0.5), not COCO AR.
+Encoder spatial metrics, `pan_span_mass`, and `pan_spatial_pointing` remain;
+decoder IoU and box recall measure localization. Joint checkpoints are selected
+by `class_agnostic_AP`; class-aware AP checkpoints cannot resume with this metric.
 
 `tools/diagnostic_testing.py` supports checkpoint snapshots, collection, cached
-analysis, per-class AP, visualization, augmentation inspection and small training
+analysis, class-agnostic evaluation, visualization, augmentation inspection and small training
 probes. Diagnostic caches contain final decoder predictions only.
 

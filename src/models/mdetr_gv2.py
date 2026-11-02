@@ -162,7 +162,6 @@ class MDETRGv2(nn.Module):
             "pan_logits": pan_logits,
             "intermediate_grounding_logits": encoded.intermediate_grounding_logits,
             "dense_query_mask": active,
-            "feature_shapes": [feature.shape[-2:] for feature in fused_pyramid],
         }
 
     @staticmethod
@@ -178,8 +177,6 @@ class MDETRGv2(nn.Module):
                 "pred_token_logits": state["pan_logits"],
                 "query_mask": state["dense_query_mask"],
                 "spatial_coordinates": state["multiscale"].base_coordinates,
-                "feature_shapes": state["feature_shapes"],
-                "valid_ratios": state["multiscale"].valid_ratios,
             },
             "encoder_grounding_aux": [
                 {"pred_token_logits": logits, "query_mask": state["dense_query_mask"]}

@@ -8,7 +8,6 @@ import torch
 
 from src.build import build_evaluation_loader, build_model
 from src.config import get, load_config
-from src.data.ontologies import get_ontology
 from src.data.holdout import check_checkpoint_split
 from src.engine import evaluate
 
@@ -31,7 +30,7 @@ def _append_architecture_overrides(args: argparse.Namespace) -> list[str]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Evaluate MDETR-Gv2 with COCO HBB metrics.")
+    parser = argparse.ArgumentParser(description="Evaluate MDETR-Gv2 with class-agnostic COCO HBB metrics.")
     parser.add_argument("--config", required=True)
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument(
@@ -62,15 +61,15 @@ def main() -> int:
     )
     model = build_model(config).to(device)
     model.load_checkpoint_weights(checkpoint)
-    ontology = get_ontology(get(config, "data.dataset_type"))
     metrics = evaluate(
         model=model,
         loader=evaluation_loader,
         device=device,
         image_size=int(get(config, "data.image_size", 704)),
-        ontology_classes=ontology.classes,
         precision=str(get(config, "training.precision", "bf16")),
+        iou_threshold=float(get(config, "training.metrics.iou_threshold", 0.5)),
     )
+    print("COCO HBB (class-agnostic)")
     print(json.dumps(metrics, indent=2, sort_keys=True))
     return 0
 
