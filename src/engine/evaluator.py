@@ -34,9 +34,11 @@ def build_caption_class_token_masks(
 
 def detection_recalls(
     ground_truth: dict[str, Any], predictions: list[dict[str, Any]],
-    *, iou_threshold: float = 0.5,
+    *, iou_threshold: float = 0.5, max_detections: int = 100,
 ) -> dict[str, float]:
-    """Global top-100, class-aware one-to-one recall at one IoU threshold; not COCO AR."""
+    """Top-query-count, class-aware one-to-one recall; not COCO AR."""
+    if isinstance(max_detections, bool) or not isinstance(max_detections, int) or max_detections < 1:
+        raise ValueError("max_detections must be a positive integer.")
     gt_by_image, pred_by_image = defaultdict(list), defaultdict(list)
     for gt in ground_truth["annotations"]:
         if not gt.get("iscrowd", 0) and not gt.get("ignore", 0):
@@ -51,7 +53,7 @@ def detection_recalls(
         area = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
         labels = np.array([item["category_id"] for item in truth])
         used = np.zeros(len(truth), dtype=bool)
-        ranked = sorted(pred_by_image[image_id], key=lambda item: -item["score"])[:100]
+        ranked = sorted(pred_by_image[image_id], key=lambda item: -item["score"])[:max_detections]
         for prediction in ranked:
             x, y, w, h = prediction["bbox"]
             wh = np.maximum(0.0, np.minimum(boxes[:, 2:], [x + w, y + h])
@@ -62,7 +64,7 @@ def detection_recalls(
             if eligible.any():
                 used[int(np.where(eligible, overlap, -1.0).argmax())] = True
                 hits += 1
-    return {"detection_recall@100": hits / total if total else 0.0}
+    return {f"detection_recall@{max_detections}": hits / total if total else 0.0}
 
 
 class CocoHBBAccumulator:
@@ -83,6 +85,7 @@ class CocoHBBAccumulator:
         }
         self.predictions: list[dict[str, Any]] = []
         self.annotation_id = 1
+        self.num_queries: int | None = None
 
     def update(
         self, *, outputs: dict[str, Any], targets: list[dict[str, Any]], captions: list[str],
@@ -90,6 +93,10 @@ class CocoHBBAccumulator:
         required = ("pred_token_logits", "pred_boxes", "query_mask", "text_offsets", "valid_token_mask")
         if not all(key in outputs for key in required):
             raise ValueError("COCO evaluation requires full decoder outputs.")
+        num_queries = int(outputs["query_mask"].shape[1])
+        if self.num_queries is not None and self.num_queries != num_queries:
+            raise ValueError("Decoder query count changed during evaluation.")
+        self.num_queries = num_queries
         # No-object remains in the softmax denominator.
         probabilities = outputs["pred_token_logits"].float().softmax(-1)
         abs_boxes = normalized_cxcywh_to_absolute_xyxy(outputs["pred_boxes"], self.image_size)
@@ -140,7 +147,12 @@ class CocoHBBAccumulator:
             from pycocotools.cocoeval import COCOeval
         except ImportError as exc:
             raise ImportError("Install pycocotools to run COCO HBB evaluation.") from exc
-        recalls = detection_recalls(self.ground_truth, self.predictions, iou_threshold=self.iou_threshold)
+        if self.num_queries is None:
+            raise ValueError("No decoder outputs were collected for evaluation.")
+        recalls = detection_recalls(
+            self.ground_truth, self.predictions, iou_threshold=self.iou_threshold,
+            max_detections=self.num_queries,
+        )
         if not self.ground_truth["annotations"] or not self.predictions:
             return {**dict.fromkeys(_COCO_KEYS, 0.0), **recalls}
         with redirect_stdout(io.StringIO()) if silent else nullcontext():

@@ -283,7 +283,7 @@ def _phase_metric_lines(metrics, phase) -> list[str]:
         groups = [("losses", ["val_encoder_token", *decoder_losses]),
                   ("encoder", encoder), ("decoder", decoder),
                   ("COCO HBB", ["AP", "AP50", "AP75", "APS", "APM", "APL"]),
-                  ("final detections", ["detection_recall@100"])]
+                  ("final detections", [key for key in metrics if key.startswith("detection_recall@")])]
     return [line for label, keys in groups if (line := _metric_line(label, metrics, keys)) is not None]
 
 
