@@ -1,22 +1,24 @@
-"""Spatial token alignment and PAN fusion followed by text-free box decoding."""
+"""Caption phrase extraction and text-guided PAN fusion for class-agnostic detection."""
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import torch
 from torch import nn
 
 from ..data.collate import NestedTensor
+from ..data.phrase_token_targets import build_span_targets, decode_spans, pool_spans
 from .backbone import CSPDarknetBackbone
 from .fusion import PANNeck
-from .grounding import TokenAlignment
+from .grounding import CaptionSpanPredictor
 from .text import FrozenCLIPTextEncoder
-from .transformer import LearnedPointDecoder, DeformableMultimodalEncoder
+from .transformer import LearnedPointDecoder, DeformableVisualEncoder
 from .transformer.multiscale import flatten_multiscale, unflatten_multiscale
 
 
 class MDETRGv2(nn.Module):
-    """Ground captions in a spatial PAN pyramid for learned-query detection."""
+    """Fuse selected caption phrases into spatial features for learned-query detection."""
 
     def __init__(
         self,
@@ -62,7 +64,7 @@ class MDETRGv2(nn.Module):
             d_model,
             num_blocks=neck_blocks,
         )
-        self.encoder = DeformableMultimodalEncoder(
+        self.encoder = DeformableVisualEncoder(
             d_model=d_model,
             num_heads=num_heads,
             num_levels=num_feature_levels,
@@ -74,7 +76,8 @@ class MDETRGv2(nn.Module):
             rope_base=rope_base,
             rope_scale=rope_scale,
         )
-        self.pan_alignment = TokenAlignment(d_model)
+        self.span_predictor = CaptionSpanPredictor(d_model)
+        self.region_text_logit_scale = nn.Parameter(torch.tensor(math.log(1 / 0.07)))
         self.decoder = LearnedPointDecoder(
             num_queries=num_queries,
             d_model=d_model,
@@ -123,8 +126,18 @@ class MDETRGv2(nn.Module):
         self,
         samples: NestedTensor,
         captions: list[str],
+        phrase_spans: list[torch.Tensor] | None = None,
     ) -> dict[str, Any]:
         text = self.text(captions, samples.tensors.device)
+        span_logits = self.span_predictor(text.token_features)
+        predicted_spans = decode_spans(span_logits, text.valid_token_mask)
+        fusion_spans = predicted_spans
+        if phrase_spans is not None:
+            _, annotated = build_span_targets(
+                [{"phrase_spans": spans} for spans in phrase_spans], text.offsets, text.valid_token_mask,
+            )
+            fusion_spans = [torch.unique(spans, dim=0) for spans in annotated]
+        phrase_features, phrase_mask = pool_spans(text.token_features, fusion_spans)
         visual_features = self.backbone(samples.tensors)
         visual_pyramid = self.pan_neck.project(visual_features)
         multiscale = flatten_multiscale(visual_pyramid, samples.mask)
@@ -137,59 +150,43 @@ class MDETRGv2(nn.Module):
             level_start_index=multiscale.level_start_index,
             valid_ratios=multiscale.valid_ratios,
             memory_padding_mask=multiscale.padding_mask,
-            text_tokens=text.token_features,
-            valid_token_mask=text.valid_token_mask,
         )
-        active = ~multiscale.padding_mask
-        logits = encoded.grounding_logits.float()
-        token_weights = logits[..., :-1].softmax(-1)
-        token_weights = token_weights * text.valid_token_mask[:, None, :] * active.unsqueeze(-1)
-        phrase_features = token_weights.to(text.token_features.dtype) @ text.token_features
-        foreground = logits.softmax(-1)[..., :-1].sum(-1, keepdim=True) * active.unsqueeze(-1)
         fused_pyramid = self.pan_neck(
-            unflatten_multiscale(encoded.memory, visual_pyramid),
-            unflatten_multiscale(phrase_features, visual_pyramid),
-            unflatten_multiscale(foreground.to(encoded.memory.dtype), visual_pyramid),
+            unflatten_multiscale(encoded, visual_pyramid), phrase_features, phrase_mask,
         )
         memory = torch.cat([feature.flatten(2).transpose(1, 2) for feature in fused_pyramid], dim=1)
         memory = memory.masked_fill(multiscale.padding_mask.unsqueeze(-1), 0.0)
-        pan_logits = self.pan_alignment(memory, text.token_features, text.valid_token_mask)
         return {
             "text": text,
             "multiscale": multiscale,
             "memory": memory,
-            "grounding_logits": encoded.grounding_logits,
-            "pan_logits": pan_logits,
-            "intermediate_grounding_logits": encoded.intermediate_grounding_logits,
-            "dense_query_mask": active,
+            "span_logits": span_logits,
+            "pred_spans": predicted_spans,
+            "pan_features": fused_pyramid,
+            "region_text_scale": self.region_text_logit_scale.clamp(max=math.log(100.0)).exp(),
         }
 
     @staticmethod
     def _encoder_public_outputs(state: dict[str, Any]) -> dict[str, Any]:
         text = state["text"]
         return {
-            "encoder_outputs": {
-                "pred_token_logits": state["grounding_logits"],
-                "query_mask": state["dense_query_mask"],
-                "spatial_coordinates": state["multiscale"].base_coordinates,
-            },
+            "span_logits": state["span_logits"],
+            "pred_spans": state["pred_spans"],
+            "text_features": text.token_features,
             "pan_outputs": {
-                "pred_token_logits": state["pan_logits"],
-                "query_mask": state["dense_query_mask"],
-                "spatial_coordinates": state["multiscale"].base_coordinates,
+                "features": state["pan_features"],
+                "valid_ratios": state["multiscale"].valid_ratios,
             },
-            "encoder_grounding_aux": [
-                {"pred_token_logits": logits, "query_mask": state["dense_query_mask"]}
-                for logits in state["intermediate_grounding_logits"]
-            ],
+            "region_text_scale": state["region_text_scale"],
             "text_offsets": text.offsets,
             "valid_token_mask": text.valid_token_mask,
-            "text_attention_mask": text.attention_mask,
         }
 
-    def forward_encoder(self, samples: NestedTensor, captions: list[str]) -> dict[str, Any]:
-        """Train caption-token grounding without encoder box predictions."""
-        return self._encoder_public_outputs(self._encode(samples, captions))
+    def forward_encoder(
+        self, samples: NestedTensor, captions: list[str], *,
+        phrase_spans: list[torch.Tensor] | None = None,
+    ) -> dict[str, Any]:
+        return self.forward(samples, captions, encoder_only=True, phrase_spans=phrase_spans)
 
     def forward(
         self,
@@ -197,8 +194,11 @@ class MDETRGv2(nn.Module):
         captions: list[str],
         *,
         encoder_only: bool = False,
+        phrase_spans: list[torch.Tensor] | None = None,
     ) -> dict[str, Any]:
-        state = self._encode(samples, captions)
+        if phrase_spans is not None and (not encoder_only or not self.training):
+            raise ValueError("Annotated phrase spans are only accepted during Phase 1 training.")
+        state = self._encode(samples, captions, phrase_spans)
         if encoder_only:
             return self._encoder_public_outputs(state)
         multiscale = state["multiscale"]

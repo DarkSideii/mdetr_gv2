@@ -161,13 +161,12 @@ def build_criterion(config: dict[str, Any]) -> SetCriterion:
     )
     return SetCriterion(
         matcher, image_size=image_size,
-        encoder_token_weight=float(get(config, "loss.weights.encoder_token", 2.0)),
-        encoder_intermediate_token_weight=float(get(config, "loss.weights.encoder_intermediate_token", 0.5)),
+        encoder_span_weight=float(get(config, "loss.weights.encoder_span", 1.0)),
+        pan_region_text_weight=float(get(config, "loss.weights.pan_region_text", 1.0)),
         decoder_objectness_weight=float(get(config, "loss.weights.decoder_objectness", 1.0)),
         decoder_l1_weight=float(get(config, "loss.weights.decoder_l1", 5.0)),
         decoder_gsiou_weight=float(get(config, "loss.weights.decoder_gsiou", 2.0)),
         decoder_auxiliary_weight=float(get(config, "loss.weights.decoder_auxiliary", 1.0)),
         no_object_weight=float(get(config, "loss.no_object_weight", 0.1)),
-        token_negative_ratio=float(get(config, "loss.encoder_token_negative_ratio", 3.0)),
         gsiou_gamma=gamma, gsiou_kappa=kappa,
     )

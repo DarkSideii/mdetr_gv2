@@ -16,17 +16,16 @@ from torch.utils.data import DataLoader
 
 from ..config import get
 from ..data.holdout import check_checkpoint_split, training_split_metadata
-from ..data.phrase_token_targets import build_batch_token_targets
+from ..data.phrase_token_targets import build_span_targets
 from ..losses.box_ops import box_cxcywh_to_xyxy, box_iou
 from ..losses.criterion import LossScales, SetCriterion
-from ..losses.matcher import match_encoder_tokens
 from ..utils import move_targets_to_device
 from .evaluator import CocoHBBAccumulator
 from .optim import ConstantPhaseScheduler, WarmupStepPhaseScheduler, build_optimizer, build_scheduler
 
 PHASE_NAMES = ("encoder_pretrain", "joint", "localization")
 _PHASE_LABELS = {
-    "encoder_pretrain": "Phase 1 - Encoder token pretraining",
+    "encoder_pretrain": "Phase 1 - Caption spans and PAN pretraining",
     "joint": "Phase 2 - Joint training",
     "localization": "Phase 3 - Optional localization fine-tuning",
 }
@@ -128,22 +127,9 @@ def _set_phase_trainability(model: nn.Module, phase: TrainingPhase, base: dict[s
     for name, parameter in model.named_parameters():
         enabled = phase.decoder_trainable if name.startswith("decoder.") else phase.encoder_trainable
         parameter.requires_grad_(base.get(name, False) and enabled)
-    for name in ("backbone", "text", "pan_neck", "encoder", "pan_alignment"):
+    for name in ("backbone", "text", "pan_neck", "encoder", "span_predictor"):
         getattr(model, name).train(phase.encoder_trainable)
     model.decoder.train(phase.decoder_trainable)
-
-
-def _token_probabilities(logits: torch.Tensor, valid_token_mask: torch.Tensor) -> torch.Tensor:
-    tokens = logits[..., :valid_token_mask.shape[-1]].masked_fill(
-        ~valid_token_mask[:, None, :], torch.finfo(logits.dtype).min,
-    )
-    return torch.cat((tokens, logits[..., -1:]), -1).float().softmax(-1)[..., :-1]
-
-
-def _matched_span_mass(probabilities, token_targets, batch_index, source_indices, target_indices):
-    masks = token_targets[batch_index][target_indices].to(probabilities.device, dtype=torch.bool)
-    selected = probabilities[batch_index, source_indices]
-    return (selected * masks.to(selected.dtype)).sum(-1)
 
 
 def _aligned_box_iou(predicted_cxcywh: torch.Tensor, target_cxcywh: torch.Tensor) -> torch.Tensor:
@@ -151,40 +137,14 @@ def _aligned_box_iou(predicted_cxcywh: torch.Tensor, target_cxcywh: torch.Tensor
     return pairwise.diagonal()
 
 
-def _add_encoder_metrics(accumulator, *, outputs, targets, token_targets, valid_token_mask, indices,
-                         prefix="encoder"):
-    probabilities = _token_probabilities(outputs["pred_token_logits"], valid_token_mask)
-    for b, (source, destination) in enumerate(indices):
-        if source.numel():
-            mass = _matched_span_mass(probabilities, token_targets, b, source, destination)
-            accumulator.add_sum(f"{prefix}_span_mass", mass.sum(), mass.numel())
-
-        active = torch.nonzero(outputs["query_mask"][b], as_tuple=False).flatten()
-        if not active.numel() or not len(targets[b]["boxes"]):
-            continue
-        points = outputs["spatial_coordinates"][b, active].float()
-        boxes = targets[b]["boxes"].to(device=points.device, dtype=points.dtype)
-        phrase_masks = token_targets[b].to(device=points.device, dtype=probabilities.dtype)
-        scores = probabilities[b, active]
-
-        if prefix == "encoder":
-            nearest = torch.cdist(boxes[:, :2], points).argmin(-1)
-            center_mass = (scores[nearest] * phrase_masks).sum(-1)
-            accumulator.add_sum("encoder_gt_span_mass", center_mass.sum(), center_mass.numel())
-
-        inside = ((points[:, None, :] - boxes[None, :, :2]).abs() <= boxes[None, :, 2:] / 2).all(-1)
-        spans, assignments = torch.unique(phrase_masks, dim=0, return_inverse=True)
-        for group, span in enumerate(spans):
-            member_boxes = boxes[assignments == group]
-            region = inside[:, assignments == group].any(-1)
-            if not region.any():
-                overflow = ((points[:, None, :] - member_boxes[None, :, :2]).abs()
-                            - member_boxes[None, :, 2:] / 2).clamp_min(0)
-                region[overflow.square().sum(-1).min(-1).values.argmin()] = True
-            phrase_scores = scores @ span
-            accumulator.add(f"{prefix}_spatial_pointing", region[phrase_scores.argmax()].float())
-            if prefix == "encoder" and (~region).any():
-                accumulator.add("encoder_spatial_gap", phrase_scores[region].mean() - phrase_scores[~region].mean())
+def _add_span_metrics(accumulator, predicted, expected):
+    for prediction, truth in zip(predicted, expected):
+        predicted_set = set(map(tuple, prediction.tolist()))
+        expected_set = set(map(tuple, truth.tolist()))
+        correct = len(predicted_set & expected_set)
+        accumulator.add_sum("span_precision", correct, len(predicted_set))
+        accumulator.add_sum("span_recall", correct, len(expected_set))
+        accumulator.add("span_exact_accuracy", float(predicted_set == expected_set))
 
 
 def _add_decoder_metrics(accumulator, *, outputs, targets, decoder_indices):
@@ -208,18 +168,11 @@ def _add_decoder_recall(accumulator, *, outputs, targets, iou_threshold):
 
 
 def _collect_batch_metrics(accumulator, *, outputs, targets, criterion, iou_threshold,
-                           matches=None):
-    token_targets = build_batch_token_targets(targets, outputs["text_offsets"], outputs["valid_token_mask"])
-    encoder = outputs["encoder_outputs"]
-    encoder_matches = (matches["encoder"] if matches and "encoder" in matches
-                       else match_encoder_tokens(encoder, targets, token_targets)[0])
-    _add_encoder_metrics(accumulator, outputs=encoder, targets=targets, token_targets=token_targets,
-                         valid_token_mask=outputs["valid_token_mask"], indices=encoder_matches)
-    pan = outputs["pan_outputs"]
-    pan_matches = (matches["pan"] if matches and "pan" in matches
-                   else match_encoder_tokens(pan, targets, token_targets)[0])
-    _add_encoder_metrics(accumulator, outputs=pan, targets=targets, token_targets=token_targets,
-                         valid_token_mask=outputs["valid_token_mask"], indices=pan_matches, prefix="pan")
+                           matches=None, region_text=None):
+    _, expected_spans = build_span_targets(targets, outputs["text_offsets"], outputs["valid_token_mask"])
+    _add_span_metrics(accumulator, outputs["pred_spans"], expected_spans)
+    if region_text is not None:
+        accumulator.add_sum("pan_region_text_accuracy", region_text["correct"], region_text["count"])
     if "pred_boxes" in outputs:
         indices = (matches["decoder"] if matches and "decoder" in matches
                    else criterion.matcher(outputs, targets))
@@ -249,10 +202,13 @@ def validation_summary(model, criterion, loader, device, precision, phase, loss_
         _collect_batch_metrics(
             accumulator, outputs=outputs, targets=targets, criterion=criterion,
             iou_threshold=iou_threshold, matches=losses.get("_matches"),
+            region_text=losses.get("_region_text"),
         )
         if coco is not None:
             coco.update(outputs=outputs, targets=targets)
     metrics = accumulator.means()
+    precision, recall = metrics.setdefault("span_precision", 0.0), metrics.setdefault("span_recall", 0.0)
+    metrics["span_f1"] = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
     metrics["val_loss"] = metrics.get("val_loss_total", 0.0)
     if coco is not None:
         metrics.update(coco.compute(silent=True))
@@ -267,14 +223,14 @@ def _metric_line(label, metrics, keys):
 def _phase_metric_lines(metrics, phase) -> list[str]:
     decoder = ["decoder_box_iou", "decoder_box_recall"]
     decoder_losses = ["val_decoder_objectness", "val_decoder_l1", "val_decoder_gsiou"]
-    encoder = ["encoder_span_mass", "encoder_gt_span_mass", "encoder_spatial_pointing", "encoder_spatial_gap"]
-    pan = ["pan_span_mass", "pan_spatial_pointing"]
+    spans = ["span_precision", "span_recall", "span_f1", "span_exact_accuracy"]
+    pan = ["pan_region_text_accuracy"]
     if phase.name == "encoder_pretrain":
-        groups = [("encoder", encoder), ("PAN", pan),
-                  ("encoder losses", ["val_encoder_token", "val_pan_token"])]
+        groups = [("spans", spans), ("PAN", pan),
+                  ("encoder losses", ["val_encoder_span", "val_pan_region_text"])]
     else:
-        groups = [("losses", ["val_encoder_token", "val_pan_token", *decoder_losses]),
-                  ("encoder", encoder), ("PAN", pan), ("decoder", decoder),
+        groups = [("losses", ["val_encoder_span", "val_pan_region_text", *decoder_losses]),
+                  ("spans", spans), ("PAN", pan), ("decoder", decoder),
                   ("COCO HBB (class-agnostic)", ["AP", "AP50", "AP75", "APS", "APM", "APL"]),
                   ("final detections", [key for key in metrics if key.startswith("detection_recall@")])]
     return [line for label, keys in groups if (line := _metric_line(label, metrics, keys)) is not None]
@@ -290,9 +246,8 @@ def _primary_metric(metrics, phase) -> tuple[str, float]:
 def _reported_metrics(metrics, phase) -> dict[str, float]:
     if phase.name != "encoder_pretrain":
         return dict(metrics)
-    keys = ["val_loss", "encoder_span_mass", "encoder_gt_span_mass", "encoder_spatial_pointing",
-            "encoder_spatial_gap", "pan_span_mass", "pan_spatial_pointing", "val_pan_token",
-            *(key for key in metrics if key.startswith("val_encoder_"))]
+    keys = ["val_loss", "val_encoder_span", "val_pan_region_text", "pan_region_text_accuracy",
+            "span_precision", "span_recall", "span_f1", "span_exact_accuracy"]
     return {key: metrics[key] for key in keys if key in metrics}
 
 
@@ -367,7 +322,7 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
                 allow_encoder_pretrain=phase.name == "joint",
             )
             if phase.name == "joint" and initialized.get("phase") == "encoder_pretrain":
-                print("Loaded Phase 1 encoder weights; the reference-coupled decoder starts fresh.")
+                print("Loaded Phase 1 span predictor, visual encoder and PAN; the decoder starts fresh.")
             initialization_source = str(resolved_init)
     model.train()
     criterion.train()
@@ -415,6 +370,8 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
         print(f"initialized from: {initialization_source}")
     print(f"decoder={'on' if phase.run_decoder else 'off'} encoder_trainable={phase.encoder_trainable} "
           f"decoder_trainable={phase.decoder_trainable} coco_eval={phase.coco_eval}")
+    print("PAN phrases: " + ("annotated during training; predicted during validation"
+                              if phase.name == "encoder_pretrain" else "predicted during training and validation"))
     metrics_path = phase_output / "metrics.csv"
     if resume is None and metrics_path.exists():
         metrics_path.unlink()
@@ -434,7 +391,11 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
             window_start = (batch_index // accumulation) * accumulation
             window_size = min(accumulation, len(train_loader) - window_start)
             with _autocast_context(device, precision):
-                outputs = model(samples, captions, encoder_only=not phase.run_decoder)
+                outputs = model(
+                    samples, captions, encoder_only=not phase.run_decoder,
+                    phrase_spans=([target["phrase_spans"] for target in targets]
+                                  if phase.name == "encoder_pretrain" else None),
+                )
                 losses = criterion(outputs, targets, loss_scales=loss_scales)
                 loss = losses["loss_total"] / window_size
             if not torch.isfinite(loss):

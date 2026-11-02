@@ -59,14 +59,13 @@ loss:
     l1: 5.0
     gsiou: 2.0
   weights:
-    encoder_token: 2.0
-    encoder_intermediate_token: 0.5
+    encoder_span: 1.0
+    pan_region_text: 1.0
     decoder_objectness: 1.0
     decoder_l1: 5.0
     decoder_gsiou: 2.0
     decoder_auxiliary: 1.0
   no_object_weight: 0.1
-  encoder_token_negative_ratio: 3.0
   gsiou:
     gamma: -3.0
     kappa: 16.0

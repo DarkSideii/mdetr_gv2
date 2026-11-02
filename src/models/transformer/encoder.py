@@ -1,13 +1,11 @@
-"""Refine multiscale visual features and predict spatial caption-token guides."""
+"""Refine multiscale visual features before phrase-guided PAN fusion."""
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
 
 import torch
 from torch import nn
 
-from ..grounding import TokenAlignment
 from ..position import ReferencePositionAdapter
 from ...ops import (
     OfficialMultiScaleDeformableAttention,
@@ -15,15 +13,8 @@ from ...ops import (
 )
 
 
-@dataclass
-class MultimodalEncoderOutput:
-    memory: torch.Tensor
-    grounding_logits: torch.Tensor
-    intermediate_grounding_logits: list[torch.Tensor]
-
-
 class EncoderLayer(nn.Module):
-    """Deformable visual attention and FFN followed by token alignment."""
+    """Deformable visual attention followed by an FFN."""
 
     def __init__(
         self,
@@ -63,7 +54,6 @@ class EncoderLayer(nn.Module):
         else:
             raise ValueError(f"Unknown position mode: {position_mode}")
 
-        self.token_alignment = TokenAlignment(d_model)
         self.linear1 = nn.Linear(d_model, dim_feedforward)
         self.linear2 = nn.Linear(dim_feedforward, d_model)
         self.activation = nn.GELU()
@@ -81,9 +71,7 @@ class EncoderLayer(nn.Module):
         level_start_index: torch.Tensor,
         valid_ratios: torch.Tensor,
         memory_padding_mask: torch.Tensor,
-        text_tokens: torch.Tensor,
-        valid_token_mask: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         positioned = self.position(memory, base_coordinates)
         common = dict(
             query=positioned,
@@ -101,13 +89,11 @@ class EncoderLayer(nn.Module):
 
         ff = self.linear2(self.dropout(self.activation(self.linear1(memory))))
         memory = self.norm_ffn(memory + self.dropout(ff))
-        memory = memory.masked_fill(memory_padding_mask.unsqueeze(-1), 0.0)
-        logits = self.token_alignment(memory, text_tokens, valid_token_mask)
-        return memory, logits
+        return memory.masked_fill(memory_padding_mask.unsqueeze(-1), 0.0)
 
 
-class DeformableMultimodalEncoder(nn.Module):
-    """Predict spatial token relevance before text-guided PAN fusion."""
+class DeformableVisualEncoder(nn.Module):
+    """Exchange spatial information across the visual pyramid."""
 
     def __init__(
         self,
@@ -124,6 +110,8 @@ class DeformableMultimodalEncoder(nn.Module):
         rope_scale: float,
     ) -> None:
         super().__init__()
+        if num_layers < 1:
+            raise ValueError("num_layers must be positive.")
         position = ReferencePositionAdapter(
             d_model,
             mode=position_mode,
@@ -152,12 +140,9 @@ class DeformableMultimodalEncoder(nn.Module):
         level_start_index: torch.Tensor,
         valid_ratios: torch.Tensor,
         memory_padding_mask: torch.Tensor,
-        text_tokens: torch.Tensor,
-        valid_token_mask: torch.Tensor,
-    ) -> MultimodalEncoderOutput:
-        layer_logits = []
+    ) -> torch.Tensor:
         for layer in self.layers:
-            memory, logits = layer(
+            memory = layer(
                 memory,
                 base_coordinates=base_coordinates,
                 reference_points=reference_points,
@@ -165,8 +150,5 @@ class DeformableMultimodalEncoder(nn.Module):
                 level_start_index=level_start_index,
                 valid_ratios=valid_ratios,
                 memory_padding_mask=memory_padding_mask,
-                text_tokens=text_tokens,
-                valid_token_mask=valid_token_mask,
             )
-            layer_logits.append(logits)
-        return MultimodalEncoderOutput(memory, layer_logits[-1], layer_logits[:-1])
+        return memory

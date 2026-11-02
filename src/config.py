@@ -124,7 +124,7 @@ def validate_config(config: dict[str, Any]) -> None:
     for forbidden_key in ("model.class_phrases", "model.selected_classes", "model.vocabulary"):
         if get(config, forbidden_key) is not None:
             raise ConfigError(
-                f"{forbidden_key} is not allowed; the detector grounds the full caption token sequence."
+                f"{forbidden_key} is not allowed; phrase prompts are extracted from captions."
             )
 
     neck_blocks = int(get(config, "model.neck.num_blocks", 2))
@@ -161,9 +161,10 @@ def validate_config(config: dict[str, Any]) -> None:
     if rope_base <= 1.0 or rope_scale <= 0:
         raise ConfigError("RoPE base must be > 1 and RoPE scale must be positive.")
 
-    token_negative_ratio = float(get(config, "loss.encoder_token_negative_ratio", 3.0))
-    if not math.isfinite(token_negative_ratio) or token_negative_ratio < 0:
-        raise ConfigError("loss.encoder_token_negative_ratio must be finite and non-negative.")
+    for key in ("loss.weights.encoder_token", "loss.weights.encoder_intermediate_token",
+                "loss.encoder_token_negative_ratio"):
+        if get(config, key) is not None:
+            raise ConfigError(f"Remove {key}; use loss.weights.encoder_span and loss.weights.pan_region_text.")
 
     obsolete_keys = (
         "loss.weights.objectness",
@@ -192,8 +193,8 @@ def validate_config(config: dict[str, Any]) -> None:
 
     for key in (
         "loss.matcher.objectness",
-        "loss.weights.encoder_token",
-        "loss.weights.encoder_intermediate_token",
+        "loss.weights.encoder_span",
+        "loss.weights.pan_region_text",
         "loss.weights.decoder_objectness",
         "loss.weights.decoder_l1",
         "loss.weights.decoder_gsiou",

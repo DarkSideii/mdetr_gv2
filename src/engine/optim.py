@@ -16,7 +16,7 @@ from ..config import get
 def _no_weight_decay(name: str, parameter: nn.Parameter) -> bool:
     lowered = name.casefold()
     return (
-        parameter.ndim == 1
+        parameter.ndim < 2
         or lowered.endswith(".bias")
         or "norm" in lowered
         or "level_embed" in lowered
@@ -41,7 +41,9 @@ def _parameter_component(name: str) -> str:
         return "decoder"
     if lowered.startswith("encoder."):
         return "encoder"
-    if lowered.startswith(("pan_neck.", "pan_alignment.")):
+    if lowered.startswith("span_predictor."):
+        return "span"
+    if lowered.startswith("pan_neck.") or lowered == "region_text_logit_scale":
         return "neck"
     return "main"
 
@@ -56,7 +58,7 @@ def _lr_for_parameter(name: str, config: dict[str, Any]) -> float:
         return float(get(config, "optimizer.lr_text_encoder", 1e-6))
     if lowered.startswith("text.projection") or lowered.startswith("text.norm"):
         return float(get(config, "optimizer.lr_text_projection", 5e-5))
-    if "box_heads" in lowered or "objectness_head" in lowered:
+    if "box_heads" in lowered or "objectness_head" in lowered or lowered.startswith("span_predictor."):
         return float(get(config, "optimizer.lr_heads", 2e-4))
     return float(get(config, "optimizer.lr_main", 1e-4))
 

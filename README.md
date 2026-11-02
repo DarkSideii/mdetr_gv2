@@ -1,22 +1,26 @@
 # MDETR-Gv2 — learned queries
 
-Class-agnostic horizontal-box detection with CSPDarknet/PAN, a CLIP text tower,
-a multimodal deformable encoder, and a learned-query deformable RoPE decoder.
+Class-agnostic horizontal-box detection with CSPDarknet, a visual deformable
+encoder, caption-phrase-guided PAN, and a learned-query deformable RoPE decoder.
 This branch is learned-query-only. The dynamic-query baseline remains on `main`.
 
 ## Architecture
 
 - `model.num_queries` learned positional embeddings (default 100); zero initial content.
 - 2D reference points refined by each decoder layer's predicted box center.
-- Encoder deformable attention and FFNs predict spatial caption-token guides before PAN fusion.
-- `pan_neck.py` fuses those soft guides inside the top-down and bottom-up CSP blocks.
-- Pre-PAN and post-PAN token supervision use annotated regions; no encoder box regression.
+- A BIO token classifier extracts object phrases from contextual CLIP caption embeddings.
+- Only tokens inside selected spans are mean-pooled into a variable-length phrase set.
+- The visual encoder refines P3/P4/P5 through deformable attention and FFNs.
+- `pan_neck.py` fuses the phrase set inside its top-down and bottom-up CSP blocks
+  with YOLO-World-inspired max-sigmoid guidance. An empty phrase set leaves the gate neutral.
+- Ground-truth regions supervise PAN region-text alignment; no encoder box regression.
 - The decoder reads only the fused spatial pyramid and predicts boxes and binary objectness.
 - Decoder Hungarian matching uses objectness, L1 and GSIoU, including auxiliary layers.
 
 There is no proposal selection, decoder text path, or box-to-phrase lookup.
-Detections contain boxes and objectness scores; caption-token supervision stays
-in the encoder/PAN.
+Detections contain boxes and objectness scores. Caption-span prediction and
+region-text supervision remain outside the decoder. CLIP contextualizes the
+caption, but PAN receives only pooled selected spans, not an all-token mixture.
 
 ## Configuration
 
@@ -43,38 +47,48 @@ set it for the phase being launched. Other data and optimizer settings remain.
 Replace `loss.matcher.token` with `loss.matcher.objectness` and
 `loss.weights.decoder_token` with `loss.weights.decoder_objectness` (both 1.0).
 Remove `training.phases.localization.decoder_token_scale` if present.
+Replace `loss.weights.encoder_token` and `encoder_intermediate_token` with
+`encoder_span: 1.0` and `pan_region_text: 1.0`; remove
+`loss.encoder_token_negative_ratio`. There are no spatial token heads or token
+matching losses in this design.
 Checkpoints from the previous architecture cannot initialize or resume this design.
 
 ## Training
 
-Phase 1 trains the backbone, encoder, PAN and text projection through spatial
-caption-token supervision. The main token weight averages pre-PAN and post-PAN
-losses; intermediate encoder token losses retain their existing weight.
-Phase 2 trains the encoder and learned-query decoder jointly; localization
-remains an optional third phase.
+Phase 1 trains caption-span prediction with BIO cross-entropy and trains the
+backbone, visual encoder, PAN and text projection with region-text contrastive
+loss. Regions are pooled from fused PAN features using annotated boxes and
+compared with annotated phrase embeddings. These boxes are loss targets only;
+they are not predictions or decoder proposals.
+
+Phase 1 training uses annotated phrases as PAN prompts while the span predictor
+learns. Validation always uses predicted spans. Phase 2 uses predicted spans for
+both training and validation, while retaining the span and region-text losses.
+No annotated spans are accepted as model inputs during validation or joint training.
+
+The template defaults below remain configurable per run:
 
 | Phase | CLI name | Epochs | LR × 0.1 | Best checkpoint |
 |---|---|---:|---|---|
-| 1 — Encoder token pretraining | `encoder_pretrain` | 200 | 181–200 | Lowest validation token loss |
+| 1 — Span and PAN pretraining | `encoder_pretrain` | 200 | 181–200 | Lowest combined validation loss |
 | 2 — Joint training | `joint` | 100 | 91–100 | Highest class-agnostic validation AP |
-| 3 — Optional localization | `localization` | 10 | 10 | Highest class-agnostic validation AP75 |
 
 Use the original train/holdout split throughout. Joint training can initialize
 from `encoder_pretrain/checkpoint_best.pt`; encoder weights must match the
-current architecture, and the decoder starts fresh. Encoder token losses remain
+current architecture, and the decoder starts fresh. Span and region-text losses remain
 active during joint training (scale 0.5), alongside decoder supervision. The encoder LR multiplier
 is 0.25 and the decoder LR multiplier is 1.0.
 CLIP remains frozen by default.
 
 Decoder objectness/L1/GSIoU coefficients are **1/5/2**; no-object is **0.1**.
 Every intermediate decoder output receives the same 1/5/2 supervision at fixed
-auxiliary weight **1.0**, without a ramp or division by decoder depth. Token-loss
-normalization and GSIoU remain Gv2's, not exact copies of original MDETR's loss.
+auxiliary weight **1.0**, without a ramp or division by decoder depth. GSIoU remains
+Gv2's, not an exact copy of original MDETR's box loss.
 
 Templates use FP32, a step scheduler and no warmup. An omitted
 `scheduler.step_drop_last_epochs` defaults to `max(1, epochs // 10)` for the
 selected phase. Each phase gets a fresh optimizer/scheduler; `--resume` restores
-an interrupted run instead. Optional localization runs only when selected.
+an interrupted run instead.
 
 ```bash
 python -u train.py --config configs/gv2_dota_learned.yaml \
@@ -110,8 +124,11 @@ annotated object as one foreground category and ranks boxes by objectness,
 without phrase assignment or NMS. COCO AP keeps its standard maxDets=100;
 custom Recall@Q uses the actual decoder query count and class-agnostic, one-to-one
 matching at the configured IoU threshold (default 0.5), not COCO AR.
-Encoder spatial metrics, `pan_span_mass`, and `pan_spatial_pointing` remain;
-decoder IoU and box recall measure localization. Joint checkpoints are selected
+Encoder metrics are exact-span precision, recall and F1; `span_exact_accuracy`
+requires the complete predicted phrase set to match a caption's annotated set.
+`pan_region_text_accuracy` measures top-1 phrase retrieval from pooled annotated
+regions against the batch phrase set; it is not box IoU or a pointing metric.
+Decoder IoU and box recall still measure localization. Joint checkpoints are selected
 by `class_agnostic_AP`; class-aware AP checkpoints cannot resume with this metric.
 
 `tools/diagnostic_testing.py` supports checkpoint snapshots, collection, cached

@@ -1,4 +1,4 @@
-"""Spatial token supervision for the encoder/PAN and box/objectness decoder losses."""
+"""Caption-span and PAN region-text supervision with class-agnostic decoder losses."""
 from __future__ import annotations
 
 import math
@@ -8,11 +8,12 @@ from typing import Any, Mapping
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torchvision.ops import roi_align
 
-from ..data.phrase_token_targets import build_batch_token_targets
-from .box_ops import normalized_cxcywh_to_absolute_xyxy
+from ..data.phrase_token_targets import build_span_targets, pool_spans
+from .box_ops import box_cxcywh_to_xyxy, normalized_cxcywh_to_absolute_xyxy
 from .gsiou import aligned_gsiou_loss
-from .matcher import HungarianMatcher, match_encoder_tokens
+from .matcher import HungarianMatcher
 
 
 @dataclass(frozen=True)
@@ -37,22 +38,21 @@ class LossScales:
 class SetCriterion(nn.Module):
     def __init__(
         self, matcher: HungarianMatcher, *, image_size: int = 704,
-        encoder_token_weight: float = 2.0, encoder_intermediate_token_weight: float = 0.5,
+        encoder_span_weight: float = 1.0, pan_region_text_weight: float = 1.0,
         decoder_objectness_weight: float = 1.0, decoder_l1_weight: float = 5.0,
         decoder_gsiou_weight: float = 2.0, decoder_auxiliary_weight: float = 1.0,
-        no_object_weight: float = 0.1, token_negative_ratio: float = 3.0,
+        no_object_weight: float = 0.1,
         gsiou_gamma: float = -3.0, gsiou_kappa: float = 16.0,
     ) -> None:
         super().__init__()
         self.matcher, self.image_size = matcher, image_size
         weights = {
-            "encoder_token_weight": encoder_token_weight,
-            "encoder_intermediate_token_weight": encoder_intermediate_token_weight,
+            "encoder_span_weight": encoder_span_weight,
+            "pan_region_text_weight": pan_region_text_weight,
             "decoder_objectness_weight": decoder_objectness_weight, "decoder_l1_weight": decoder_l1_weight,
             "decoder_gsiou_weight": decoder_gsiou_weight,
             "decoder_auxiliary_weight": decoder_auxiliary_weight,
             "no_object_weight": no_object_weight,
-            "token_negative_ratio": token_negative_ratio,
         }
         for name, value in weights.items():
             if not math.isfinite(value) or value < 0:
@@ -60,34 +60,79 @@ class SetCriterion(nn.Module):
             setattr(self, name, float(value))
         self.gamma, self.kappa = float(gsiou_gamma), float(gsiou_kappa)
 
-    def _token_loss(
-        self, outputs: dict[str, torch.Tensor], token_targets: list[torch.Tensor],
-        indices: list[tuple[torch.Tensor, torch.Tensor]], *,
-        background_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Supervise matched phrases and hard negatives outside annotated regions."""
-        logits, query_mask = outputs["pred_token_logits"], outputs["query_mask"]
-        log_probability = logits.float().log_softmax(dim=-1)
-        losses: list[torch.Tensor] = []
-        for batch_index, (source, target) in enumerate(indices):
-            if source.numel():
-                masks = token_targets[batch_index][target].to(logits.device, dtype=torch.bool)
-                positive = log_probability[batch_index, source, :-1].masked_fill(~masks, -torch.inf)
-                losses.append(-torch.logsumexp(positive, dim=-1))
-            unmatched_mask = (query_mask if background_mask is None else background_mask)[batch_index].clone()
-            unmatched_mask[source] = False
-            unmatched = torch.nonzero(unmatched_mask, as_tuple=False).flatten()
-            if not unmatched.numel():
-                continue
-            negative = -log_probability[batch_index, unmatched, -1]
-            count = min(unmatched.numel(), math.ceil(self.token_negative_ratio * max(1, source.numel())))
-            if not count:
-                continue
-            negative = negative.topk(count).values
-            losses.append(self.no_object_weight * negative)
-        if not losses:
-            return logits[..., -1].float().sum() * 0.0
-        return torch.cat(losses).mean()
+    @staticmethod
+    def _span_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        active = labels != -100
+        if not active.any():
+            return logits.float().sum() * 0.0
+        return F.cross_entropy(logits[active].float(), labels[active])
+
+    @staticmethod
+    def _region_text_loss(outputs, targets, object_spans):
+        """Align pooled GT regions with phrase embeddings; repeated phrases are positives."""
+        features = outputs["pan_outputs"]["features"]
+        valid_ratios = outputs["pan_outputs"]["valid_ratios"]
+        text = outputs["text_features"]
+        counts = [len(target["boxes"]) for target in targets]
+        if len(features) != valid_ratios.shape[1] or valid_ratios.shape != (len(targets), len(features), 2):
+            raise ValueError("PAN feature levels and valid ratios do not match the target batch.")
+        if any(count != len(spans) for count, spans in zip(counts, object_spans)):
+            raise ValueError("Every ground-truth box must have one phrase span.")
+        if any(target.get("class_names") is not None and len(target["class_names"]) != count
+               for target, count in zip(targets, counts)):
+            raise ValueError("Annotation names must align with ground-truth boxes.")
+        if not sum(counts):
+            zero = text.float().sum() * 0.0 + outputs["region_text_scale"] * 0.0
+            for feature in features:
+                zero = zero + feature.float().sum() * 0.0
+            return zero, {"correct": 0, "count": 0}
+
+        batch_indices = torch.repeat_interleave(
+            torch.arange(len(targets), device=text.device), torch.tensor(counts, device=text.device),
+            output_size=sum(counts),
+        )
+        boxes = torch.cat([box_cxcywh_to_xyxy(target["boxes"].to(text.device).float())
+                           for target in targets])
+        regions = []
+        for level, feature in enumerate(features):
+            height, width = feature.shape[-2:]
+            scale = valid_ratios[:, level].float() * boxes.new_tensor([width, height])
+            scaled = boxes * scale[batch_indices].repeat(1, 2)
+            rois = torch.cat((batch_indices[:, None].float(), scaled), dim=1)
+            regions.append(roi_align(feature.float(), rois, output_size=1, aligned=True).flatten(1))
+        regions = F.normalize(torch.stack(regions).mean(0), dim=-1, eps=1e-6)
+
+        unique_spans, region_names, phrase_names = [], [], []
+        for target, spans in zip(targets, object_spans):
+            # Annotation names keep singular/plural aliases from becoming negatives.
+            names = target.get("class_names")
+            if names is None:
+                names = [target["caption"][start:end]
+                         for start, end in target["phrase_spans"].detach().cpu().tolist()]
+            names = [" ".join(name.casefold().replace("-", " ").replace("_", " ").split()) for name in names]
+            indices = {}
+            for index, span in enumerate(spans.detach().cpu().tolist()):
+                previous = indices.setdefault(tuple(span), index)
+                if names[previous] != names[index]:
+                    raise ValueError("One caption span has conflicting annotation names.")
+            selected = list(indices.values())
+            unique_spans.append(spans[selected])
+            region_names.extend(names)
+            phrase_names.extend(names[index] for index in selected)
+        phrase_features, phrase_mask = pool_spans(text, unique_spans)
+        phrases = F.normalize(phrase_features[phrase_mask].float(), dim=-1, eps=1e-6)
+        identities = {name: index for index, name in enumerate(dict.fromkeys(phrase_names))}
+        region_ids = torch.tensor([identities[name] for name in region_names], device=text.device)
+        phrase_ids = torch.tensor([identities[name] for name in phrase_names], device=text.device)
+        positive = region_ids[:, None] == phrase_ids[None, :]
+        logits = outputs["region_text_scale"].float() * (regions @ phrases.T)
+        losses = F.binary_cross_entropy_with_logits(logits, positive.float(), reduction="none")
+        positives = (losses * positive).sum(-1) / positive.sum(-1)
+        negative = ~positive
+        negatives = (losses * negative).sum(-1) / negative.sum(-1).clamp_min(1)
+        loss = ((positives + negatives) / (1 + negative.any(-1).float())).mean()
+        correct = positive.gather(1, logits.detach().argmax(-1, keepdim=True)).sum()
+        return loss, {"correct": correct, "count": len(regions)}
 
     def _objectness_loss(
         self, outputs: dict[str, torch.Tensor],
@@ -140,36 +185,20 @@ class SetCriterion(nn.Module):
         scales = loss_scales if isinstance(loss_scales, LossScales) else LossScales.from_mapping(loss_scales)
         if scales.encoder == 0 and scales.decoder == 0:
             raise ValueError("At least one of encoder or decoder loss scales must be positive.")
-        token_targets = build_batch_token_targets(targets, outputs["text_offsets"], outputs["valid_token_mask"])
         losses: dict[str, Any] = {}
         matches = {}
-        zero = outputs["encoder_outputs"]["pred_token_logits"][..., -1].float().sum() * 0.0
+        zero = outputs["span_logits"].float().sum() * 0.0
         encoder_total = decoder_total = zero
         if scales.encoder > 0:
-            encoder = outputs["encoder_outputs"]
-            indices, background_mask = match_encoder_tokens(encoder, targets, token_targets)
-            losses["encoder_token"] = self._token_loss(
-                encoder, token_targets, indices, background_mask=background_mask,
-            )
-            matches["encoder"] = indices
-            pan = outputs["pan_outputs"]
-            pan_indices, pan_background = match_encoder_tokens(pan, targets, token_targets)
-            losses["pan_token"] = self._token_loss(
-                pan, token_targets, pan_indices, background_mask=pan_background,
-            )
-            matches["pan"] = pan_indices
-            intermediate_total = zero
-            for index, auxiliary in enumerate(outputs["encoder_grounding_aux"]):
-                key = f"encoder_layer_{index}_token"
-                losses[key] = self._token_loss(
-                    auxiliary, token_targets, indices, background_mask=background_mask,
-                )
-                intermediate_total = intermediate_total + losses[key]
-            losses["encoder_intermediate_token"] = intermediate_total
+            labels, object_spans = build_span_targets(targets, outputs["text_offsets"], outputs["valid_token_mask"])
+            losses["encoder_span"] = self._span_loss(outputs["span_logits"], labels)
+            losses["pan_region_text"], region_metrics = self._region_text_loss(outputs, targets, object_spans)
             encoder_total = scales.encoder * (
-                self.encoder_token_weight * (losses["encoder_token"] + losses["pan_token"]) / 2
-                + self.encoder_intermediate_token_weight * intermediate_total
+                self.encoder_span_weight * losses["encoder_span"]
+                + self.pan_region_text_weight * losses["pan_region_text"]
             )
+            if return_matches:
+                losses["_region_text"] = region_metrics
         if scales.decoder > 0:
             if "pred_boxes" not in outputs:
                 raise ValueError("Decoder losses were requested from encoder-only outputs.")
