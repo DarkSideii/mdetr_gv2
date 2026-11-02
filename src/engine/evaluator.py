@@ -14,6 +14,7 @@ from torch.utils.data import DataLoader
 from ..data.captions import find_phrase_spans
 from ..data.phrase_token_targets import char_spans_to_token_mask
 from ..losses.box_ops import normalized_cxcywh_to_absolute_xyxy
+from ..postprocess import box_token_probabilities
 from ..utils import move_targets_to_device
 
 _COCO_KEYS = ("AP", "AP50", "AP75", "APS", "APM", "APL")
@@ -89,16 +90,19 @@ class CocoHBBAccumulator:
 
     def update(
         self, *, outputs: dict[str, Any], targets: list[dict[str, Any]], captions: list[str],
+        token_probabilities: torch.Tensor | None = None,
     ) -> None:
-        required = ("pred_token_logits", "pred_boxes", "query_mask", "text_offsets", "valid_token_mask")
+        required = ("pan_outputs", "pred_objectness_logits", "pred_boxes", "query_mask",
+                    "text_offsets", "valid_token_mask")
         if not all(key in outputs for key in required):
             raise ValueError("COCO evaluation requires full decoder outputs.")
         num_queries = int(outputs["query_mask"].shape[1])
         if self.num_queries is not None and self.num_queries != num_queries:
             raise ValueError("Decoder query count changed during evaluation.")
         self.num_queries = num_queries
-        # No-object remains in the softmax denominator.
-        probabilities = outputs["pred_token_logits"].float().softmax(-1)
+        probabilities = (box_token_probabilities(outputs) if token_probabilities is None
+                         else token_probabilities)
+        objectness = outputs["pred_objectness_logits"].float().sigmoid()
         abs_boxes = normalized_cxcywh_to_absolute_xyxy(outputs["pred_boxes"], self.image_size)
         abs_boxes = abs_boxes.clamp(0, self.image_size - 1)
         for b, target in enumerate(targets):
@@ -132,6 +136,7 @@ class CocoHBBAccumulator:
                 active_probabilities[:, mask].sum(-1) for mask in masks.values()
             ], -1)
             scores, best_classes = phrase_scores.max(-1)
+            scores = scores * objectness[b, active]
             selected_boxes = abs_boxes[b, active].detach().cpu().tolist()
             for box, score, class_index in zip(selected_boxes, scores.tolist(), best_classes.tolist()):
                 x0, y0, x1, y1 = box

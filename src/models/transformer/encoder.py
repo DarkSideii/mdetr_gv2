@@ -1,4 +1,4 @@
-"""Encode multiscale visual memory with progressive predicted-phrase fusion."""
+"""Refine multiscale visual features and predict spatial caption-token guides."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
-from ..grounding import PredictedPhraseFusion
+from ..grounding import TokenAlignment
 from ..position import ReferencePositionAdapter
 from ...ops import (
     OfficialMultiScaleDeformableAttention,
@@ -23,7 +23,7 @@ class MultimodalEncoderOutput:
 
 
 class EncoderLayer(nn.Module):
-    """Visual deformable attention followed by prediction-driven language fusion."""
+    """Deformable visual attention and FFN followed by token alignment."""
 
     def __init__(
         self,
@@ -63,7 +63,7 @@ class EncoderLayer(nn.Module):
         else:
             raise ValueError(f"Unknown position mode: {position_mode}")
 
-        self.grounding_fusion = PredictedPhraseFusion(d_model, dropout=dropout)
+        self.token_alignment = TokenAlignment(d_model)
         self.linear1 = nn.Linear(d_model, dim_feedforward)
         self.linear2 = nn.Linear(dim_feedforward, d_model)
         self.activation = nn.GELU()
@@ -99,23 +99,15 @@ class EncoderLayer(nn.Module):
             visual_update = self.self_attention(**common)
         memory = self.norm_visual(memory + self.dropout(visual_update))
 
-        dense_query_mask = ~memory_padding_mask
-        grounding = self.grounding_fusion(
-            memory,
-            text_tokens,
-            valid_token_mask,
-            query_mask=dense_query_mask,
-        )
-        memory = grounding.features
-
         ff = self.linear2(self.dropout(self.activation(self.linear1(memory))))
         memory = self.norm_ffn(memory + self.dropout(ff))
-        memory = memory * dense_query_mask.unsqueeze(-1).to(memory.dtype)
-        return memory, grounding.logits
+        memory = memory.masked_fill(memory_padding_mask.unsqueeze(-1), 0.0)
+        logits = self.token_alignment(memory, text_tokens, valid_token_mask)
+        return memory, logits
 
 
 class DeformableMultimodalEncoder(nn.Module):
-    """Progressive encoder-side open-vocabulary grounding and fusion."""
+    """Predict spatial token relevance before text-guided PAN fusion."""
 
     def __init__(
         self,
@@ -135,8 +127,6 @@ class DeformableMultimodalEncoder(nn.Module):
         position = ReferencePositionAdapter(
             d_model,
             mode=position_mode,
-            rope_base=rope_base,
-            rope_scale=rope_scale,
         )
         prototype = EncoderLayer(
             d_model=d_model,

@@ -185,10 +185,16 @@ def validate_config(config: dict[str, Any]) -> None:
         if get(config, key) is not None:
             raise ConfigError(f"Remove {key}; encoder box regression was removed.")
 
+    for key in ("loss.matcher.token", "loss.weights.decoder_token",
+                "training.phases.localization.decoder_token_scale"):
+        if get(config, key) is not None:
+            raise ConfigError(f"Remove {key}; the decoder uses objectness, not caption-token predictions.")
+
     for key in (
+        "loss.matcher.objectness",
         "loss.weights.encoder_token",
         "loss.weights.encoder_intermediate_token",
-        "loss.weights.decoder_token",
+        "loss.weights.decoder_objectness",
         "loss.weights.decoder_l1",
         "loss.weights.decoder_gsiou",
         "loss.weights.decoder_auxiliary",
@@ -269,7 +275,6 @@ def validate_config(config: dict[str, Any]) -> None:
         "training.phases.localization.encoder_lr_scale",
         "training.phases.localization.decoder_lr_scale",
         "training.phases.localization.encoder_loss_scale",
-        "training.phases.localization.decoder_token_scale",
         "training.phases.localization.decoder_l1_scale",
         "training.phases.localization.decoder_gsiou_scale",
         "training.phases.localization.auxiliary_scale",

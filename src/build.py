@@ -155,7 +155,7 @@ def build_criterion(config: dict[str, Any]) -> SetCriterion:
     image_size = int(get(config, "data.image_size", 704))
     gamma, kappa = float(get(config, "loss.gsiou.gamma", -3.0)), float(get(config, "loss.gsiou.kappa", 16.0))
     matcher = HungarianMatcher(
-        image_size=image_size, token_cost=float(get(config, "loss.matcher.token", 1.0)),
+        image_size=image_size, objectness_cost=float(get(config, "loss.matcher.objectness", 1.0)),
         l1_cost=float(get(config, "loss.matcher.l1", 5.0)),
         gsiou_cost=float(get(config, "loss.matcher.gsiou", 2.0)), gsiou_gamma=gamma, gsiou_kappa=kappa,
     )
@@ -163,7 +163,7 @@ def build_criterion(config: dict[str, Any]) -> SetCriterion:
         matcher, image_size=image_size,
         encoder_token_weight=float(get(config, "loss.weights.encoder_token", 2.0)),
         encoder_intermediate_token_weight=float(get(config, "loss.weights.encoder_intermediate_token", 0.5)),
-        decoder_token_weight=float(get(config, "loss.weights.decoder_token", 1.0)),
+        decoder_objectness_weight=float(get(config, "loss.weights.decoder_objectness", 1.0)),
         decoder_l1_weight=float(get(config, "loss.weights.decoder_l1", 5.0)),
         decoder_gsiou_weight=float(get(config, "loss.weights.decoder_gsiou", 2.0)),
         decoder_auxiliary_weight=float(get(config, "loss.weights.decoder_auxiliary", 1.0)),

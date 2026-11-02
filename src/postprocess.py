@@ -1,11 +1,43 @@
-"""Decode full-caption predictions using token probabilities."""
+"""Associate decoded boxes with spatial caption-token predictions from the PAN."""
 from __future__ import annotations
 
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
-from .losses.box_ops import normalized_cxcywh_to_absolute_xyxy
+from .losses.box_ops import box_cxcywh_to_xyxy, normalized_cxcywh_to_absolute_xyxy
+
+
+@torch.no_grad()
+def box_token_probabilities(outputs: dict[str, Any]) -> torch.Tensor:
+    """Pool a 3x3 interior grid per box across the fused pyramid, excluding padding."""
+    pan = outputs["pan_outputs"]
+    logits = pan["pred_token_logits"].float()
+    valid = outputs["valid_token_mask"]
+    logits = torch.cat((logits[..., :-1].masked_fill(~valid[:, None, :], -torch.inf),
+                        logits[..., -1:]), dim=-1)
+    probabilities = logits.softmax(-1) * pan["query_mask"].unsqueeze(-1)
+    boxes = box_cxcywh_to_xyxy(outputs["pred_boxes"].float()).clamp(0.0, 1.0)
+    axis = (torch.arange(3, device=boxes.device, dtype=boxes.dtype) + 0.5) / 3
+    y, x = torch.meshgrid(axis, axis, indexing="ij")
+    offsets = torch.stack((x, y), -1).reshape(1, 1, 9, 2)
+    points = boxes[:, :, None, :2] + offsets * (boxes[:, :, None, 2:] - boxes[:, :, None, :2])
+    pooled = probabilities.new_zeros((*boxes.shape[:2], probabilities.shape[-1]))
+    start = 0
+    for level, (height, width) in enumerate(pan["feature_shapes"]):
+        size = height * width
+        level_probabilities = probabilities[:, start:start + size].transpose(1, 2).reshape(
+            probabilities.shape[0], probabilities.shape[-1], height, width,
+        )
+        grid = points * pan["valid_ratios"][:, None, level:level + 1, :] * 2 - 1
+        sampled = F.grid_sample(level_probabilities, grid, align_corners=False)
+        pooled += sampled.sum(-1).transpose(1, 2)
+        start += size
+    total = pooled.sum(-1, keepdim=True)
+    pooled = pooled / total.clamp_min(1e-12)
+    pooled[..., -1] += (total.squeeze(-1) == 0).to(pooled.dtype)
+    return pooled
 
 
 @torch.no_grad()
@@ -16,16 +48,12 @@ def postprocess_open_vocabulary(
     image_size: int = 704,
     score_threshold: float = 0.0,
 ) -> list[list[dict[str, Any]]]:
-    """Decode model outputs without targets, class IDs, or known phrase masks.
-
-    The detector's grounding output remains a soft distribution over caption
-    token positions. Each returned prediction includes its full valid-token
-    score vector plus the highest-scoring token and character offset.
-    """
+    """Combine class-agnostic objectness with box-aligned PAN token probabilities."""
     if len(captions) != outputs["pred_boxes"].shape[0]:
         raise ValueError("Caption batch does not match model outputs.")
 
-    probabilities = outputs["pred_token_logits"].softmax(dim=-1)
+    probabilities = box_token_probabilities(outputs)
+    objectness = outputs["pred_objectness_logits"].float().sigmoid()
     valid_token_mask = outputs["valid_token_mask"]
     offsets = outputs["text_offsets"]
     query_mask = outputs["query_mask"]
@@ -40,7 +68,7 @@ def postprocess_open_vocabulary(
             0.0,
         )
         grounding_confidence, top_token = token_probability.max(dim=-1)
-        scores = grounding_confidence
+        scores = objectness[batch_index] * grounding_confidence
 
         predictions: list[dict[str, Any]] = []
         active_queries = torch.nonzero(query_mask[batch_index], as_tuple=False).flatten()
@@ -67,7 +95,7 @@ def postprocess_open_vocabulary(
                     "box_xyxy": [float(value) for value in boxes[batch_index, query_index].tolist()],
                     "score": score,
                     "grounding_confidence": float(grounding_confidence[query_index].item()),
-                    "no_object_probability": float(probabilities[batch_index, query_index, -1].item()),
+                    "no_object_probability": float(1.0 - objectness[batch_index, query_index].item()),
                     "top_token_index": token_index,
                     "top_character_span": (int(start), int(end)),
                     "top_token_text": caption[int(start):int(end)],

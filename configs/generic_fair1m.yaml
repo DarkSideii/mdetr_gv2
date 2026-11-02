@@ -55,13 +55,13 @@ model:
     cross_num_points: 4
 loss:
   matcher:
-    token: 1.0
+    objectness: 1.0
     l1: 5.0
     gsiou: 2.0
   weights:
     encoder_token: 2.0
     encoder_intermediate_token: 0.5
-    decoder_token: 1.0
+    decoder_objectness: 1.0
     decoder_l1: 5.0
     decoder_gsiou: 2.0
     decoder_auxiliary: 1.0
@@ -114,7 +114,6 @@ training:
       encoder_lr_scale: 0.1
       decoder_lr_scale: 1.0
       encoder_loss_scale: 0.25
-      decoder_token_scale: 0.5
       decoder_l1_scale: 1.0
       decoder_gsiou_scale: 1.0
       auxiliary_scale: 0.5

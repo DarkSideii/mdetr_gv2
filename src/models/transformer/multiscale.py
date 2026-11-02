@@ -27,6 +27,16 @@ def _valid_ratio(mask: torch.Tensor) -> torch.Tensor:
     return torch.stack((valid_width.float() / width, valid_height.float() / height), dim=-1)
 
 
+def unflatten_multiscale(
+    memory: torch.Tensor, features: list[torch.Tensor],
+) -> list[torch.Tensor]:
+    """Restore the original pyramid shapes without copying spatial metadata to CPU."""
+    shapes = [feature.shape[-2:] for feature in features]
+    chunks = memory.split([height * width for height, width in shapes], dim=1)
+    return [chunk.transpose(1, 2).reshape(memory.shape[0], memory.shape[-1], height, width)
+            for chunk, (height, width) in zip(chunks, shapes)]
+
+
 def flatten_multiscale(
     features: list[torch.Tensor],
     image_padding_mask: torch.Tensor,

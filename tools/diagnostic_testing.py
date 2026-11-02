@@ -28,7 +28,7 @@ from tqdm import tqdm
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 KS = (100,)
 
 
@@ -106,9 +106,9 @@ def safe_mean(values) -> float | None:
 
 def score_values(stage: dict, mode: str = 'phrase') -> np.ndarray:
     if mode == 'phrase':
-        return array(stage['phrase'], float)
+        return array(stage['phrase'], float) * array(stage['objectness'], float)
     if mode == 'foreground':
-        return 1. - array(stage['no_object'], float)
+        return array(stage['objectness'], float)
     raise ValueError(f'Unknown score mode: {mode}')
 
 
@@ -225,15 +225,26 @@ def required_cap(gt: dict) -> int:
 
 def oracle_outputs(targets: list[dict], captions: list[str], offsets: torch.Tensor,
                    valid: torch.Tensor, classes: tuple[str, ...]) -> dict:
+    """Paint known token regions for the separated-box spatial-pooling sanity check."""
     from src.engine.evaluator import build_caption_class_token_masks
+    from src.losses.box_ops import box_cxcywh_to_xyxy
     device = offsets.device
     n = max(len(t['labels']) for t in targets)
-    logits = torch.full((len(targets), n, valid.shape[1] + 1), -40., device=device)
+    shapes = [(88, 88), (44, 44), (22, 22)]
+    coordinates = []
+    for height, width in shapes:
+        y, x = torch.meshgrid((torch.arange(height, device=device) + .5) / height,
+                              (torch.arange(width, device=device) + .5) / width, indexing='ij')
+        coordinates.append(torch.stack((x, y), -1).reshape(-1, 2))
+    coordinates = torch.cat(coordinates)
+    logits = torch.full((len(targets), len(coordinates), valid.shape[1] + 1), -40., device=device)
     logits[:, :, -1] = 40.
     boxes = torch.zeros((len(targets), n, 4), device=device)
+    objectness = torch.full((len(targets), n), -40., device=device)
     active = torch.zeros((len(targets), n), dtype=torch.bool, device=device)
     for b, target in enumerate(targets):
         masks = build_caption_class_token_masks(captions[b], classes, offsets[b], valid[b])
+        regions = box_cxcywh_to_xyxy(target['boxes'].to(device))
         for q, cid in enumerate(target['labels'].tolist()):
             if cid not in masks or not masks[cid].any():
                 raise ValueError(f'Ground-truth class {classes[cid]!r} has no caption tokens.')
@@ -243,11 +254,19 @@ def oracle_outputs(targets: list[dict], captions: list[str], offsets: torch.Tens
                     unique &= ~mask
             if not unique.any():
                 raise ValueError(f'No exclusive token for class {classes[cid]!r}; inspect class masks.')
-            logits[b, q, :] = -40.
-            logits[b, q, :-1][unique] = 40.
+            inside = ((coordinates >= regions[q, :2]) & (coordinates <= regions[q, 2:])).all(-1)
+            if (logits[b, inside, -1] < 0).any():
+                raise ValueError('Spatial oracle requires nonoverlapping object regions.')
+            logits[b, inside, :] = -40.
+            region_indices = torch.nonzero(inside, as_tuple=False).flatten()
+            token_indices = torch.nonzero(unique, as_tuple=False).flatten()
+            logits[b, region_indices[:, None], token_indices[None, :]] = 40.
             boxes[b, q] = target['boxes'][q].to(device)
+            objectness[b, q] = 40.
             active[b, q] = True
-    return dict(pred_boxes=boxes, pred_token_logits=logits,
+    pan = dict(pred_token_logits=logits, query_mask=torch.ones(logits.shape[:2], dtype=torch.bool, device=device),
+               feature_shapes=shapes, valid_ratios=torch.ones(len(targets), len(shapes), 2, device=device))
+    return dict(pred_boxes=boxes, pred_objectness_logits=objectness, pan_outputs=pan,
                 query_mask=active, text_offsets=offsets, valid_token_mask=valid)
 
 
@@ -257,16 +276,18 @@ def cmd_sanity(args) -> None:
     import re
     out = new_dir(args.out)
     classes = get_ontology(args.dataset).classes
-    # Artificial offsets test conversion/mapping; collect also tests actual CLIP offsets.
+    # Separated regions isolate spatial pooling and caption-to-category mapping.
     caption = '; '.join(classes) + '.'
     spans = [(m.start(), m.end()) for m in re.finditer(r'[\w]+', caption)]
     offsets = torch.tensor([[(0, 0), *spans, (0, 0)]])
     valid = torch.ones(offsets.shape[:2], dtype=torch.bool)
     valid[:, [0, -1]] = False
     abs_boxes, labels = [], []
+    columns = int(np.ceil(np.sqrt(len(classes))))
+    cell = 704 / columns
     for i in range(len(classes)):
-        x, y = 12 + (i % 3) * 215, 15 + (i // 3) * 210
-        abs_boxes.append([x, y, x + 61, y + 93])
+        x, y = (i % columns + .15) * cell, (i // columns + .15) * cell
+        abs_boxes.append([x, y, x + .5 * cell, y + .5 * cell])
         labels.append(i)
     a = torch.tensor(abs_boxes, dtype=torch.float32)
     boxes = torch.cat(((a[:, :2] + a[:, 2:]) / 2, a[:, 2:] - a[:, :2]), 1) / 704
@@ -459,14 +480,13 @@ def load_model(cp: dict, config: dict, device, *, allow_encoder_pretrain: bool =
     return model.to(device).eval()
 
 
-def pack_stage(boxes, logits, offsets, valid, caption, target, classes, size,
+def pack_stage(boxes, probabilities, objectness, offsets, valid, caption, target, classes, size,
                query_indices) -> dict:
     from src.engine.evaluator import build_caption_class_token_masks
     from src.data.phrase_token_targets import char_spans_to_token_mask
     from src.losses.box_ops import normalized_cxcywh_to_absolute_xyxy
     if not torch.isfinite(boxes).all():
         raise ValueError('Non-finite model boxes.')
-    probabilities = logits.float().softmax(-1)
     if not torch.isfinite(probabilities).all():
         raise ValueError('Non-finite token probabilities.')
     masks = build_caption_class_token_masks(caption, classes, offsets, valid)
@@ -476,9 +496,7 @@ def pack_stage(boxes, logits, offsets, valid, caption, target, classes, size,
     phrase, labels = scores.max(-1)
     labels = labels.masked_fill(phrase < 0, -1)
     raw = normalized_cxcywh_to_absolute_xyxy(boxes, size)
-    masked = logits[:, :-1].masked_fill(~valid[None, :], torch.finfo(logits.dtype).min)
-    masked_p = torch.cat((masked, logits[:, -1:]), -1).float().softmax(-1)
-    token_confidence, token_id = masked_p[:, :-1].max(-1)
+    token_confidence, token_id = probabilities[:, :-1].masked_fill(~valid[None, :], 0.).max(-1)
     gt_masks = char_spans_to_token_mask(target['phrase_spans'].to(offsets.device), offsets, valid)
     token_hits = gt_masks[:, token_id].T
     top_token_classes = torch.full_like(labels, -1)
@@ -488,7 +506,8 @@ def pack_stage(boxes, logits, offsets, valid, caption, target, classes, size,
     return dict(boxes=raw.clamp(0, size - 1).detach().float().cpu(),
                 raw_boxes=raw.detach().float().cpu(), labels=labels.detach().cpu(),
                 phrase=phrase.detach().float().cpu(), phrase_scores=scores.detach().float().cpu(),
-                no_object=probabilities[:, -1].detach().float().cpu(),
+                objectness=objectness.detach().float().cpu(),
+                no_object=(1. - objectness).detach().float().cpu(),
                 invalid_token_mass=probabilities[:, :-1][:, ~valid].sum(-1).detach().float().cpu(),
                 token_confidence=token_confidence.detach().float().cpu(),
                 token_id=token_id.detach().cpu(), token_class=top_token_classes.detach().cpu(),
@@ -498,10 +517,10 @@ def pack_stage(boxes, logits, offsets, valid, caption, target, classes, size,
 @torch.no_grad()
 def collect_pass(model, dataset, device, precision: str, batch_size: int):
     from src.engine.evaluator import CocoHBBAccumulator, build_caption_class_token_masks
+    from src.postprocess import box_token_probabilities
     from src.utils import move_targets_to_device
     classes, size = dataset.ontology.classes, dataset.image_size
     acc = CocoHBBAccumulator(image_size=size, ontology_classes=classes)
-    gold = CocoHBBAccumulator(image_size=size, ontology_classes=classes)
     records, token_rows = [], []
     paths = {r.image_id: r for r in dataset.records}
     if len(paths) != len(dataset.records):
@@ -511,10 +530,9 @@ def collect_pass(model, dataset, device, precision: str, batch_size: int):
         targets = move_targets_to_device(targets, device)
         with autocast(device, precision):
             outputs = model(samples.to(device), captions)
-        acc.update(outputs=outputs, targets=targets, captions=captions)
-        oracle = oracle_outputs(targets, captions, outputs['text_offsets'],
-                                outputs['valid_token_mask'], classes)
-        gold.update(outputs=oracle, targets=targets, captions=captions)
+        probabilities = box_token_probabilities(outputs)
+        objectness = outputs['pred_objectness_logits'].float().sigmoid()
+        acc.update(outputs=outputs, targets=targets, captions=captions, token_probabilities=probabilities)
         for b, (target, caption) in enumerate(zip(targets, captions)):
             offsets, valid = outputs['text_offsets'][b], outputs['valid_token_mask'][b]
             image_id = int(target['image_id'])
@@ -525,7 +543,7 @@ def collect_pass(model, dataset, device, precision: str, batch_size: int):
             common = dict(offsets=offsets, valid=valid, caption=caption, target=target,
                           classes=classes, size=size)
             stages = {'decoder': pack_stage(
-                outputs['pred_boxes'][b, active], outputs['pred_token_logits'][b, active],
+                outputs['pred_boxes'][b, active], probabilities[b, active], objectness[b, active],
                 query_indices=active, **common,
             )}
             gt = dict(boxes=target['boxes_abs'].detach().float().cpu(),
@@ -562,10 +580,10 @@ def collect_pass(model, dataset, device, precision: str, batch_size: int):
                 or not np.allclose(x['bbox'], y['bbox'], atol=1e-3)
                 or not np.isclose(x['score'], y['score'], atol=1e-6, rtol=1e-4)):
             raise ValueError('Diagnostic export differs from repository class/box/score conversion.')
-    cap = required_cap(gold.ground_truth)
-    oracle_result, _, _ = coco_eval(gold.ground_truth, gold.predictions, cap)
+    cap = required_cap(ground_truth)
+    oracle_result, _, _ = coco_eval(ground_truth, perfect_predictions(ground_truth), cap)
     if oracle_result['AP'] is None or oracle_result['AP'] < .999:
-        raise RuntimeError(f'Ground-truth oracle with real CLIP offsets failed: {oracle_result}')
+        raise RuntimeError(f'Direct ground-truth COCO oracle failed: {oracle_result}')
     return dict(version=CACHE_VERSION, scoring='phrase', classes=list(classes), image_size=size, records=records,
                 ground_truth=ground_truth, repository_metrics=official, oracle_metrics=oracle_result,
                 token_mapping=token_rows)
@@ -587,7 +605,7 @@ def cmd_collect(args) -> None:
                                             oracle_metrics=cache['oracle_metrics']))
     write_csv(out / 'token_mapping.csv', cache['token_mapping'])
     print('Repository metrics:', json.dumps(cache['repository_metrics']))
-    print('Real-caption oracle:', json.dumps(cache['oracle_metrics']))
+    print('Direct COCO oracle:', json.dumps(cache['oracle_metrics']))
     print(f'Cache: {out / "predictions.pt"}')
 
 
@@ -749,7 +767,7 @@ def cmd_analyze(args) -> None:
     write_csv(out / 'query_counts.csv', queries)
     write_csv(out / 'token_mapping.csv', cache['token_mapping'])
     write_json(out / 'summary.json', dict(provenance=cache['provenance'], direct_oracle=direct,
-                                        real_caption_pipeline_oracle=cache['oracle_metrics'],
+                                        collection_direct_oracle=cache['oracle_metrics'],
                                         score_sweep=sweep, per_class=per_class, stage_recall=stage_rows,
                                         annotation_ignore_requested=requested_ignore,
                                         annotation_ignore_effective=ignored,

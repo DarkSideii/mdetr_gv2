@@ -8,12 +8,15 @@ This branch is learned-query-only. The dynamic-query baseline remains on `main`.
 
 - `model.num_queries` learned positional embeddings (default 100); zero initial content.
 - 2D reference points refined by each decoder layer's predicted box center.
-- 4D decoder box predictions and full-caption token grounding, including no-object.
-- Encoder token-only matching and supervision; no encoder box prediction or regression loss.
-- Decoder Hungarian matching with token-span, L1 and GSIoU costs, including auxiliary layers.
+- Encoder deformable attention and FFNs predict spatial caption-token guides before PAN fusion.
+- `pan_neck.py` fuses those soft guides inside the top-down and bottom-up CSP blocks.
+- Pre-PAN and post-PAN token supervision use annotated regions; no encoder box regression.
+- The decoder reads only the fused spatial pyramid and predicts boxes and binary objectness.
+- Decoder Hungarian matching uses objectness, L1 and GSIoU, including auxiliary layers.
 
-There is no query-mode switch, proposal ranking, binary objectness head or
-objectness loss. The encoder still supplies image-conditioned multimodal memory.
+There is no proposal selection or decoder text path. At inference, caption-token
+probabilities are pooled from the PAN map over a 3×3 grid inside each decoded box,
+across all three levels. Objectness weights the resulting grounding scores.
 
 ## Configuration
 
@@ -37,10 +40,16 @@ Also remove `training.phases.decoder_handoff`, encoder L1/GSIoU weights and any
 `auxiliary_start`/`auxiliary_end` keys. Remove the old global
 `scheduler.step_drop_last_epochs` to use the per-run 10% default, or explicitly
 set it for the phase being launched. Other data and optimizer settings remain.
+Replace `loss.matcher.token` with `loss.matcher.objectness` and
+`loss.weights.decoder_token` with `loss.weights.decoder_objectness` (both 1.0).
+Remove `training.phases.localization.decoder_token_scale` if present.
+Checkpoints from the previous architecture cannot initialize or resume this design.
 
 ## Training
 
-Phase 1 trains encoder caption-token grounding without box supervision.
+Phase 1 trains the backbone, encoder, PAN and text projection through spatial
+caption-token supervision. The main token weight averages pre-PAN and post-PAN
+losses; intermediate encoder token losses retain their existing weight.
 Phase 2 trains the encoder and learned-query decoder jointly; localization
 remains an optional third phase.
 
@@ -57,7 +66,7 @@ active during joint training (scale 0.5), alongside decoder supervision. The enc
 is 0.25 and the decoder LR multiplier is 1.0.
 CLIP remains frozen by default.
 
-Decoder token/L1/GSIoU coefficients are **1/5/2**; no-object is **0.1**.
+Decoder objectness/L1/GSIoU coefficients are **1/5/2**; no-object is **0.1**.
 Every intermediate decoder output receives the same 1/5/2 supervision at fixed
 auxiliary weight **1.0**, without a ramp or division by decoder depth. Token-loss
 normalization and GSIoU remain Gv2's, not exact copies of original MDETR's loss.
@@ -96,9 +105,12 @@ python -u evaluate.py --config configs/gv2_dota_learned.yaml \
 
 `val` is the fixed internal holdout. `test` is the original dataset `val/`,
 reserved for final evaluation. Test loading checks checkpoint split provenance;
-it does not recreate a training split. Scoring uses decoder phrase probabilities
-without NMS. COCO AP keeps maxDets=100; custom Recall@100 is global, one-to-one
-recall at IoU 0.5, not COCO AR.
+it does not recreate a training split. Scoring combines decoder objectness and
+box-aligned PAN phrase probabilities without NMS. COCO AP keeps maxDets=100;
+custom Recall@Q uses the configured query count and class-aware, one-to-one
+matching at IoU 0.5, not COCO AR. Encoder spatial metrics remain; `pan_span_mass`
+and `pan_spatial_pointing` check post-fusion grounding. Decoder IoU and box recall
+measure localization, while `grounded_recall` measures the assembled detections.
 
 `tools/diagnostic_testing.py` supports checkpoint snapshots, collection, cached
 analysis, per-class AP, visualization, augmentation inspection and small training

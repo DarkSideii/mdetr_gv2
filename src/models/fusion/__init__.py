@@ -1,3 +1,3 @@
-from .visual_pan import VisualPAN
+from .pan_neck import PANNeck
 
-__all__ = ["VisualPAN"]
+__all__ = ["PANNeck"]

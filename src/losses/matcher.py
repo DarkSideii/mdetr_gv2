@@ -1,6 +1,4 @@
-"""Assign predictions to targets with one-to-one Hungarian matching. Combine token, L1, and scale-
-adaptive IoU costs without objectness.
-"""
+"""One-to-one box matching and spatially constrained encoder token matching."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -15,7 +13,7 @@ from .gsiou import pairwise_gsiou
 
 @dataclass(frozen=True)
 class MatchWeights:
-    token: float = 1.0
+    objectness: float = 1.0
     l1: float = 5.0
     gsiou: float = 2.0
 
@@ -25,7 +23,7 @@ class HungarianMatcher(nn.Module):
         self,
         *,
         image_size: int = 704,
-        token_cost: float = 1.0,
+        objectness_cost: float = 1.0,
         l1_cost: float = 5.0,
         gsiou_cost: float = 2.0,
         gsiou_gamma: float = -3.0,
@@ -33,7 +31,7 @@ class HungarianMatcher(nn.Module):
     ) -> None:
         super().__init__()
         self.image_size = image_size
-        self.weights = MatchWeights(token_cost, l1_cost, gsiou_cost)
+        self.weights = MatchWeights(objectness_cost, l1_cost, gsiou_cost)
         self.gamma = gsiou_gamma
         self.kappa = gsiou_kappa
 
@@ -42,10 +40,9 @@ class HungarianMatcher(nn.Module):
         self,
         outputs: dict[str, torch.Tensor],
         targets: list[dict],
-        token_targets: list[torch.Tensor],
     ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         pred_boxes = outputs["pred_boxes"]
-        pred_logits = outputs["pred_token_logits"]
+        pred_logits = outputs["pred_objectness_logits"]
         query_mask = outputs["query_mask"]
         matches: list[tuple[torch.Tensor, torch.Tensor]] = []
 
@@ -60,10 +57,7 @@ class HungarianMatcher(nn.Module):
 
             boxes = pred_boxes[batch_index, valid_query_indices]
             logits = pred_logits[batch_index, valid_query_indices]
-            positive_masks = token_targets[batch_index].to(logits.device, logits.dtype)
-
-            probabilities = logits.softmax(dim=-1)[..., : positive_masks.shape[-1]]
-            token_cost = -torch.einsum("qt,nt->qn", probabilities, positive_masks)
+            objectness_cost = -logits.sigmoid().unsqueeze(-1)
             l1_cost = torch.cdist(boxes, target_boxes, p=1)
 
             abs_boxes = normalized_cxcywh_to_absolute_xyxy(boxes, self.image_size)
@@ -76,7 +70,7 @@ class HungarianMatcher(nn.Module):
             )
 
             total = (
-                self.weights.token * token_cost
+                self.weights.objectness * objectness_cost
                 + self.weights.l1 * l1_cost
                 + self.weights.gsiou * gsiou_cost
             )

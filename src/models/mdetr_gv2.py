@@ -1,22 +1,22 @@
-"""Assemble the visual backbone, text tower, multimodal encoder, and grounding decoder. Accept
-only images and captions for detector inference.
-"""
+"""Spatial token alignment and PAN fusion followed by text-free box decoding."""
 from __future__ import annotations
 
 from typing import Any
 
+import torch
 from torch import nn
 
 from ..data.collate import NestedTensor
 from .backbone import CSPDarknetBackbone
-from .fusion import VisualPAN
+from .fusion import PANNeck
+from .grounding import TokenAlignment
 from .text import FrozenCLIPTextEncoder
 from .transformer import LearnedPointDecoder, DeformableMultimodalEncoder
-from .transformer.multiscale import flatten_multiscale
+from .transformer.multiscale import flatten_multiscale, unflatten_multiscale
 
 
 class MDETRGv2(nn.Module):
-    """Open-vocabulary caption grounding with encoder-side predicted phrase fusion."""
+    """Ground captions in a spatial PAN pyramid for learned-query detection."""
 
     def __init__(
         self,
@@ -57,7 +57,7 @@ class MDETRGv2(nn.Module):
             local_files_only=clip_local_files_only,
             frozen=clip_frozen,
         )
-        self.fusion = VisualPAN(
+        self.pan_neck = PANNeck(
             self.backbone.out_channels,
             d_model,
             num_blocks=neck_blocks,
@@ -74,6 +74,7 @@ class MDETRGv2(nn.Module):
             rope_base=rope_base,
             rope_scale=rope_scale,
         )
+        self.pan_alignment = TokenAlignment(d_model)
         self.decoder = LearnedPointDecoder(
             num_queries=num_queries,
             d_model=d_model,
@@ -125,7 +126,7 @@ class MDETRGv2(nn.Module):
     ) -> dict[str, Any]:
         text = self.text(captions, samples.tensors.device)
         visual_features = self.backbone(samples.tensors)
-        visual_pyramid = self.fusion(visual_features)
+        visual_pyramid = self.pan_neck.project(visual_features)
         multiscale = flatten_multiscale(visual_pyramid, samples.mask)
 
         encoded = self.encoder(
@@ -139,13 +140,29 @@ class MDETRGv2(nn.Module):
             text_tokens=text.token_features,
             valid_token_mask=text.valid_token_mask,
         )
+        active = ~multiscale.padding_mask
+        logits = encoded.grounding_logits.float()
+        token_weights = logits[..., :-1].softmax(-1)
+        token_weights = token_weights * text.valid_token_mask[:, None, :] * active.unsqueeze(-1)
+        phrase_features = token_weights.to(text.token_features.dtype) @ text.token_features
+        foreground = logits.softmax(-1)[..., :-1].sum(-1, keepdim=True) * active.unsqueeze(-1)
+        fused_pyramid = self.pan_neck(
+            unflatten_multiscale(encoded.memory, visual_pyramid),
+            unflatten_multiscale(phrase_features, visual_pyramid),
+            unflatten_multiscale(foreground.to(encoded.memory.dtype), visual_pyramid),
+        )
+        memory = torch.cat([feature.flatten(2).transpose(1, 2) for feature in fused_pyramid], dim=1)
+        memory = memory.masked_fill(multiscale.padding_mask.unsqueeze(-1), 0.0)
+        pan_logits = self.pan_alignment(memory, text.token_features, text.valid_token_mask)
         return {
             "text": text,
             "multiscale": multiscale,
-            "memory": encoded.memory,
+            "memory": memory,
             "grounding_logits": encoded.grounding_logits,
+            "pan_logits": pan_logits,
             "intermediate_grounding_logits": encoded.intermediate_grounding_logits,
-            "dense_query_mask": ~multiscale.padding_mask,
+            "dense_query_mask": active,
+            "feature_shapes": [feature.shape[-2:] for feature in fused_pyramid],
         }
 
     @staticmethod
@@ -156,6 +173,13 @@ class MDETRGv2(nn.Module):
                 "pred_token_logits": state["grounding_logits"],
                 "query_mask": state["dense_query_mask"],
                 "spatial_coordinates": state["multiscale"].base_coordinates,
+            },
+            "pan_outputs": {
+                "pred_token_logits": state["pan_logits"],
+                "query_mask": state["dense_query_mask"],
+                "spatial_coordinates": state["multiscale"].base_coordinates,
+                "feature_shapes": state["feature_shapes"],
+                "valid_ratios": state["multiscale"].valid_ratios,
             },
             "encoder_grounding_aux": [
                 {"pred_token_logits": logits, "query_mask": state["dense_query_mask"]}
@@ -180,7 +204,6 @@ class MDETRGv2(nn.Module):
         state = self._encode(samples, captions)
         if encoder_only:
             return self._encoder_public_outputs(state)
-        text = state["text"]
         multiscale = state["multiscale"]
         memory = state["memory"]
 
@@ -192,26 +215,24 @@ class MDETRGv2(nn.Module):
             spatial_shapes=multiscale.spatial_shapes,
             level_start_index=multiscale.level_start_index,
             valid_ratios=multiscale.valid_ratios,
-            text_tokens=text.token_features,
-            valid_token_mask=text.valid_token_mask,
         )
 
         aux_outputs = [
             {
                 "pred_boxes": boxes,
-                "pred_token_logits": grounding_logits,
+                "pred_objectness_logits": objectness_logits,
                 "query_mask": queries.query_mask,
             }
-            for boxes, grounding_logits in zip(
+            for boxes, objectness_logits in zip(
                 decoded.boxes[:-1],
-                decoded.grounding_logits[:-1],
+                decoded.objectness_logits[:-1],
             )
         ]
 
         return {
             **self._encoder_public_outputs(state),
             "pred_boxes": decoded.boxes[-1],
-            "pred_token_logits": decoded.grounding_logits[-1],
+            "pred_objectness_logits": decoded.objectness_logits[-1],
             "query_mask": queries.query_mask,
             "aux_outputs": aux_outputs,
             "initial_reference_points": decoded.initial_reference_points,

@@ -1,4 +1,4 @@
-"""Deformable RoPE decoder with learned positions and box-coupled 2D sampling points."""
+"""Text-free deformable decoder over fused spatial memory."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -7,7 +7,6 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
-from ..grounding import PredictedPhraseFusion
 from ..heads import MLP
 from ..position.reference_position import SineReferenceEmbedding
 from ..queries.learned_queries import LearnedQueryInitializer
@@ -22,13 +21,13 @@ def inverse_sigmoid(x: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
 @dataclass
 class PointDecoderOutput:
     boxes: list[torch.Tensor]
-    grounding_logits: list[torch.Tensor]
+    objectness_logits: list[torch.Tensor]
     initial_reference_points: torch.Tensor
     reference_points: list[torch.Tensor]
 
 
 class PointDecoderLayer(nn.Module):
-    """Query self-attention, point-based image attention, phrase fusion and FFN."""
+    """Query self-attention, deformable memory attention, and FFN."""
 
     def __init__(self, *, d_model: int, num_heads: int, num_levels: int,
                  cross_points: int, dim_feedforward: int, dropout: float,
@@ -50,7 +49,6 @@ class PointDecoderLayer(nn.Module):
             self.sine_position = SineReferenceEmbedding(d_model)
         else:
             raise ValueError(f"Unknown position mode: {position_mode}")
-        self.grounding_fusion = PredictedPhraseFusion(d_model, dropout=dropout)
         self.linear1 = nn.Linear(d_model, dim_feedforward)
         self.linear2 = nn.Linear(dim_feedforward, d_model)
         self.activation = nn.GELU()
@@ -63,8 +61,7 @@ class PointDecoderLayer(nn.Module):
                 reference_points: torch.Tensor, query_mask: torch.Tensor,
                 memory: torch.Tensor, memory_padding_mask: torch.Tensor,
                 spatial_shapes: torch.Tensor, level_start_index: torch.Tensor,
-                valid_ratios: torch.Tensor, text_tokens: torch.Tensor,
-                valid_token_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                valid_ratios: torch.Tensor) -> torch.Tensor:
         if reference_points.shape != (*query.shape[:2], 2):
             raise ValueError("Decoder references must be [B,Q,2].")
         active = query_mask.unsqueeze(-1).to(query.dtype)
@@ -89,16 +86,14 @@ class PointDecoderLayer(nn.Module):
         else:
             update = self.cross_attention(**common)
         query = self.norm_cross(query + self.dropout(update)) * active
-        grounding = self.grounding_fusion(query, text_tokens, valid_token_mask, query_mask=query_mask)
-        query = grounding.features
         ff = self.linear2(self.dropout(self.activation(self.linear1(query))))
-        return self.norm_ffn(query + self.dropout(ff)) * active, grounding.logits
+        return self.norm_ffn(query + self.dropout(ff)) * active
 
 
 class LearnedPointDecoder(nn.Module):
     """Predict box centers relative to, and refine, the attention XY points."""
 
-    query_design = "mdetr_g_2d_box_refine_v3"
+    query_design = "pan_fused_2d_box_refine_v1"
 
     def __init__(self, *, d_model: int, num_heads: int, num_levels: int,
                  cross_points: int, num_layers: int, dim_feedforward: int,
@@ -114,8 +109,8 @@ class LearnedPointDecoder(nn.Module):
         )
         self.layers = nn.ModuleList(deepcopy(prototype) for _ in range(num_layers))
         self.norm = nn.LayerNorm(d_model)
-        # Keep the box-head namespace and its configured optimizer learning rate.
         self.box_heads = nn.ModuleList([MLP(d_model, d_model, 4, 3)])
+        self.objectness_head = nn.Linear(d_model, 1)
         # Start with zero center offsets; retain the existing size initialization.
         with torch.no_grad():
             self.box_heads[0].layers[-1].weight[:2].zero_()
@@ -126,23 +121,23 @@ class LearnedPointDecoder(nn.Module):
     def forward(self, query: torch.Tensor, query_pos: torch.Tensor, query_mask: torch.Tensor, *,
                 memory: torch.Tensor, memory_padding_mask: torch.Tensor,
                 spatial_shapes: torch.Tensor, level_start_index: torch.Tensor,
-                valid_ratios: torch.Tensor, text_tokens: torch.Tensor,
-                valid_token_mask: torch.Tensor) -> PointDecoderOutput:
+                valid_ratios: torch.Tensor) -> PointDecoderOutput:
         current = self.ref_point_head(query_pos).sigmoid().clamp(1e-5, 1 - 1e-5)
         initial = current
         boxes, logits, references = [], [], []
         for layer in self.layers:
             references.append(current)
-            query, grounding = layer(
+            query = layer(
                 query, query_pos, reference_points=current, query_mask=query_mask,
                 memory=memory, memory_padding_mask=memory_padding_mask,
                 spatial_shapes=spatial_shapes, level_start_index=level_start_index,
-                valid_ratios=valid_ratios, text_tokens=text_tokens, valid_token_mask=valid_token_mask,
+                valid_ratios=valid_ratios,
             )
-            delta = self.box_heads[0](self.norm(query))
+            features = self.norm(query)
+            delta = self.box_heads[0](features)
             xy = (inverse_sigmoid(current) + delta[..., :2]).sigmoid()
             boxes.append(torch.cat((xy, delta[..., 2:].sigmoid()), dim=-1))
-            logits.append(grounding)
+            logits.append(self.objectness_head(features).squeeze(-1))
             # Auxiliary box losses supervise each layer's update directly.
             current = xy.detach()
         return PointDecoderOutput(boxes, logits, initial, references)
