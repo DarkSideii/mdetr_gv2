@@ -93,8 +93,6 @@ class PointDecoderLayer(nn.Module):
 class LearnedPointDecoder(nn.Module):
     """Refine full boxes across layers using 2D attention references."""
 
-    query_design = "pan_fused_2d_box_refine_v2"
-
     def __init__(self, *, d_model: int, num_heads: int, num_levels: int,
                  cross_points: int, num_layers: int, dim_feedforward: int,
                  dropout: float, position_mode: str, rope_base: float,

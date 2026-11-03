@@ -114,12 +114,6 @@ class MDETRGv2(nn.Module):
             # Keep the decoder's fresh initialization.
             current.update(encoder)
             state = current
-        elif checkpoint.get("query_design") != self.decoder.query_design:
-            raise ValueError(
-                f"Checkpoint decoder design {checkpoint.get('query_design')!r} is incompatible "
-                f"with {self.decoder.query_design!r}. Initialize joint training from an "
-                "encoder_pretrain checkpoint; do not resume or evaluate the old decoder."
-            )
         self.load_state_dict(state, strict=True)
 
     def _encode(

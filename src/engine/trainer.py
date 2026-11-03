@@ -447,7 +447,6 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
             "best_value": best_value, "validation_metrics": reported,
             "primary_metric": {"name": primary_name, "value": primary_value},
             "initialization_source": initialization_source, "config": config,
-            "query_design": model.decoder.query_design,
         }
         torch.save(checkpoint, phase_output / "checkpoint_last.pt")
         if improved:
