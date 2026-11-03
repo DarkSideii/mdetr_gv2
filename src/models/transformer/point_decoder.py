@@ -91,9 +91,9 @@ class PointDecoderLayer(nn.Module):
 
 
 class LearnedPointDecoder(nn.Module):
-    """Predict box centers relative to, and refine, the attention XY points."""
+    """Refine full boxes across layers using 2D attention references."""
 
-    query_design = "pan_fused_2d_box_refine_v1"
+    query_design = "pan_fused_2d_box_refine_v2"
 
     def __init__(self, *, d_model: int, num_heads: int, num_levels: int,
                  cross_points: int, num_layers: int, dim_feedforward: int,
@@ -124,6 +124,7 @@ class LearnedPointDecoder(nn.Module):
                 valid_ratios: torch.Tensor) -> PointDecoderOutput:
         current = self.ref_point_head(query_pos).sigmoid().clamp(1e-5, 1 - 1e-5)
         initial = current
+        previous_box = None
         boxes, logits, references = [], [], []
         for layer in self.layers:
             references.append(current)
@@ -135,9 +136,14 @@ class LearnedPointDecoder(nn.Module):
             )
             features = self.norm(query)
             delta = self.box_heads[0](features)
-            xy = (inverse_sigmoid(current) + delta[..., :2]).sigmoid()
-            boxes.append(torch.cat((xy, delta[..., 2:].sigmoid()), dim=-1))
+            if previous_box is None:
+                xy = (inverse_sigmoid(current) + delta[..., :2]).sigmoid()
+                box = torch.cat((xy, delta[..., 2:].sigmoid()), dim=-1)
+            else:
+                box = (inverse_sigmoid(previous_box) + delta).sigmoid()
+            boxes.append(box)
             logits.append(self.objectness_head(features).squeeze(-1))
             # Auxiliary box losses supervise each layer's update directly.
-            current = xy.detach()
+            previous_box = box.detach()
+            current = previous_box[..., :2]
         return PointDecoderOutput(boxes, logits, initial, references)
