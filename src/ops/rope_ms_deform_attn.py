@@ -176,7 +176,6 @@ class RoPEKeyAwareMultiScaleDeformableAttention(nn.Module):
         num_heads: int,
         num_levels: int,
         num_points: int,
-        dropout: float,
         rope_theta: float = 100.0,
         rope_scale: float = 88.0,
         im2col_step: int = 64,
@@ -210,9 +209,7 @@ class RoPEKeyAwareMultiScaleDeformableAttention(nn.Module):
             d_model,
             num_heads * num_levels * num_points * 2,
         )
-        # This is added as a learned geometric prior to the RoPE QK logits.
-        # The name is retained so optimizer grouping treats it like MMCV's
-        # attention-weight projection.
+        # Query-only geometric bias complements the sampled QK logits.
         self.attention_weights = nn.Linear(
             d_model,
             num_heads * num_levels * num_points,
@@ -222,7 +219,6 @@ class RoPEKeyAwareMultiScaleDeformableAttention(nn.Module):
             theta=rope_theta,
             coordinate_scale=rope_scale,
         )
-        self.dropout = nn.Dropout(dropout)
         self._reset_parameters()
 
     def _reset_parameters(self) -> None:
@@ -427,4 +423,4 @@ class RoPEKeyAwareMultiScaleDeformableAttention(nn.Module):
                 sampling_locations,
                 attention,
             )
-        return self.dropout(self.output_projection(output))
+        return self.output_projection(output)

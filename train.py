@@ -90,7 +90,8 @@ def main() -> int:
           f"trainable at {float(get(config, 'optimizer.lr_text_encoder', 1e-6)):.3g}"))
     print(
         "architecture: "
-        f"num_queries={int(get(config, 'model.num_queries', 100))}, references=2d, "
+        f"num_queries={int(get(config, 'model.num_queries', 100))}, "
+        "decoder_references=2d_initial/4d_refinement, "
         f"encoder_layers={int(get(config, 'model.encoder.layers', 3))}, "
         f"decoder_layers={int(get(config, 'model.decoder.layers', 6))}, "
         f"encoder_points={int(get(config, 'model.encoder.num_points', 4))}, "

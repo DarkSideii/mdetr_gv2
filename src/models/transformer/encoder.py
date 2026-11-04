@@ -39,7 +39,6 @@ class EncoderLayer(nn.Module):
                 num_heads=num_heads,
                 num_levels=num_levels,
                 num_points=num_points,
-                dropout=dropout,
                 rope_theta=rope_base,
                 rope_scale=rope_scale,
             )
@@ -49,7 +48,6 @@ class EncoderLayer(nn.Module):
                 num_heads=num_heads,
                 num_levels=num_levels,
                 num_points=num_points,
-                dropout=dropout,
             )
         else:
             raise ValueError(f"Unknown position mode: {position_mode}")

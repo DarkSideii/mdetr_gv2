@@ -7,7 +7,7 @@ This branch is learned-query-only. The dynamic-query baseline remains on `main`.
 ## Architecture
 
 - `model.num_queries` learned positional embeddings (default 100); zero initial content.
-- 2D reference points refined by each decoder layer's predicted box center.
+- Learned 2D initial references, then 4D box-relative attention with per-layer box and objectness heads.
 - A BIO token classifier extracts object phrases from contextual CLIP caption embeddings.
 - Only tokens inside selected spans are mean-pooled into a variable-length phrase set.
 - The visual encoder refines P3/P4/P5 through deformable attention and FFNs.

@@ -23,7 +23,6 @@ class PointDecoderOutput:
     boxes: list[torch.Tensor]
     objectness_logits: list[torch.Tensor]
     initial_reference_points: torch.Tensor
-    reference_points: list[torch.Tensor]
 
 
 class PointDecoderLayer(nn.Module):
@@ -38,7 +37,7 @@ class PointDecoderLayer(nn.Module):
             d_model, num_heads, dropout=dropout, batch_first=True,
         )
         common = dict(d_model=d_model, num_heads=num_heads, num_levels=num_levels,
-                      num_points=cross_points, dropout=dropout)
+                      num_points=cross_points)
         if position_mode == "reference_rope":
             self.cross_attention = RoPEKeyAwareMultiScaleDeformableAttention(
                 **common, rope_theta=rope_base, rope_scale=rope_scale,
@@ -62,8 +61,9 @@ class PointDecoderLayer(nn.Module):
                 memory: torch.Tensor, memory_padding_mask: torch.Tensor,
                 spatial_shapes: torch.Tensor, level_start_index: torch.Tensor,
                 valid_ratios: torch.Tensor) -> torch.Tensor:
-        if reference_points.shape != (*query.shape[:2], 2):
-            raise ValueError("Decoder references must be [B,Q,2].")
+        if (reference_points.shape[:-1] != query.shape[:2]
+                or reference_points.shape[-1] not in (2, 4)):
+            raise ValueError("Decoder references must be [B,Q,2] or [B,Q,4].")
         active = query_mask.unsqueeze(-1).to(query.dtype)
         query = query * active
         positioned = query + query_pos
@@ -74,10 +74,13 @@ class PointDecoderLayer(nn.Module):
         query = self.norm_self(query + self.dropout(update)) * active
         positioned = query + query_pos
         if self.sine_position is not None:
-            positioned = positioned + self.sine_position(reference_points)
+            positioned = positioned + self.sine_position(reference_points[..., :2])
+        ratios = valid_ratios
+        if reference_points.shape[-1] == 4:
+            ratios = torch.cat((ratios, ratios), dim=-1)
         common = dict(
             query=positioned, value=memory,
-            reference_points=reference_points[:, :, None, :] * valid_ratios[:, None, :, :],
+            reference_points=reference_points[:, :, None, :] * ratios[:, None, :, :],
             spatial_shapes=spatial_shapes, level_start_index=level_start_index,
             key_padding_mask=memory_padding_mask,
         )
@@ -91,7 +94,7 @@ class PointDecoderLayer(nn.Module):
 
 
 class LearnedPointDecoder(nn.Module):
-    """Refine full boxes across layers using 2D attention references."""
+    """Refine boxes with independent heads and box-relative deformable attention."""
 
     def __init__(self, *, d_model: int, num_heads: int, num_levels: int,
                  cross_points: int, num_layers: int, dim_feedforward: int,
@@ -107,12 +110,16 @@ class LearnedPointDecoder(nn.Module):
         )
         self.layers = nn.ModuleList(deepcopy(prototype) for _ in range(num_layers))
         self.norm = nn.LayerNorm(d_model)
-        self.box_heads = nn.ModuleList([MLP(d_model, d_model, 4, 3)])
-        self.objectness_head = nn.Linear(d_model, 1)
-        # Start with zero center offsets; retain the existing size initialization.
-        with torch.no_grad():
-            self.box_heads[0].layers[-1].weight[:2].zero_()
-            self.box_heads[0].layers[-1].bias[:2].zero_()
+        box_head = MLP(d_model, d_model, 4, 3)
+        nn.init.zeros_(box_head.layers[-1].weight)
+        nn.init.zeros_(box_head.layers[-1].bias)
+        self.box_heads = nn.ModuleList(deepcopy(box_head) for _ in range(num_layers))
+        # Start with small boxes; subsequent heads initially make no correction.
+        nn.init.constant_(self.box_heads[0].layers[-1].bias[2:], -2.0)
+        objectness_head = nn.Linear(d_model, 1)
+        self.objectness_heads = nn.ModuleList(
+            deepcopy(objectness_head) for _ in range(num_layers)
+        )
         self.ref_point_head = nn.Linear(d_model, 2)
         self.learned_queries = LearnedQueryInitializer(d_model, num_queries=num_queries)
 
@@ -122,10 +129,10 @@ class LearnedPointDecoder(nn.Module):
                 valid_ratios: torch.Tensor) -> PointDecoderOutput:
         current = self.ref_point_head(query_pos).sigmoid().clamp(1e-5, 1 - 1e-5)
         initial = current
-        previous_box = None
-        boxes, logits, references = [], [], []
-        for layer in self.layers:
-            references.append(current)
+        boxes, logits = [], []
+        for layer, box_head, objectness_head in zip(
+            self.layers, self.box_heads, self.objectness_heads,
+        ):
             query = layer(
                 query, query_pos, reference_points=current, query_mask=query_mask,
                 memory=memory, memory_padding_mask=memory_padding_mask,
@@ -133,15 +140,14 @@ class LearnedPointDecoder(nn.Module):
                 valid_ratios=valid_ratios,
             )
             features = self.norm(query)
-            delta = self.box_heads[0](features)
-            if previous_box is None:
+            delta = box_head(features)
+            if current.shape[-1] == 2:
                 xy = (inverse_sigmoid(current) + delta[..., :2]).sigmoid()
                 box = torch.cat((xy, delta[..., 2:].sigmoid()), dim=-1)
             else:
-                box = (inverse_sigmoid(previous_box) + delta).sigmoid()
+                box = (inverse_sigmoid(current) + delta).sigmoid()
             boxes.append(box)
-            logits.append(self.objectness_head(features).squeeze(-1))
-            # Auxiliary box losses supervise each layer's update directly.
-            previous_box = box.detach()
-            current = previous_box[..., :2]
-        return PointDecoderOutput(boxes, logits, initial, references)
+            logits.append(objectness_head(features).squeeze(-1))
+            # Each head is supervised directly; reference updates stop gradients.
+            current = box.detach()
+        return PointDecoderOutput(boxes, logits, initial)
