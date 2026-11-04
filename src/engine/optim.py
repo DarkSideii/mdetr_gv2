@@ -58,7 +58,7 @@ def _lr_for_parameter(name: str, config: dict[str, Any]) -> float:
         return float(get(config, "optimizer.lr_text_encoder", 1e-6))
     if lowered.startswith("text.projection") or lowered.startswith("text.norm"):
         return float(get(config, "optimizer.lr_text_projection", 5e-5))
-    if "box_heads" in lowered or "objectness_head" in lowered or lowered.startswith("span_predictor."):
+    if "box_heads" in lowered or "phrase_heads" in lowered or lowered.startswith("span_predictor."):
         return float(get(config, "optimizer.lr_heads", 2e-4))
     return float(get(config, "optimizer.lr_main", 1e-4))
 

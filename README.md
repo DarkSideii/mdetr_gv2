@@ -1,26 +1,27 @@
 # MDETR-Gv2 — learned queries
 
-Class-agnostic horizontal-box detection with CSPDarknet, a visual deformable
+Phrase-scored horizontal-box detection with CSPDarknet, a visual deformable
 encoder, caption-phrase-guided PAN, and a learned-query deformable RoPE decoder.
 This branch is learned-query-only. The dynamic-query baseline remains on `main`.
 
 ## Architecture
 
 - `model.num_queries` learned positional embeddings (default 100); zero initial content.
-- Learned 2D initial references, then 4D box-relative attention with per-layer box and objectness heads.
+- Learned 2D initial references, then 4D box-relative attention with per-layer box and text-similarity heads.
 - A BIO token classifier extracts object phrases from contextual CLIP caption embeddings.
+- Configurable confidence and count limits retain candidate spans beyond greedy BIO decoding.
 - Only tokens inside selected spans are mean-pooled into a variable-length phrase set.
 - The visual encoder refines P3/P4/P5 through deformable attention and FFNs.
 - `pan_neck.py` fuses the phrase set inside its top-down and bottom-up CSP blocks
   with YOLO-World-inspired max-sigmoid guidance. An empty phrase set leaves the gate neutral.
 - Ground-truth regions supervise PAN region-text alignment; no encoder box regression.
-- The decoder reads only the fused spatial pyramid and predicts boxes and binary objectness.
-- Decoder Hungarian matching uses objectness, L1 and GSIoU, including auxiliary layers.
+- Decoder attention reads only the fused spatial pyramid; prediction heads compare object embeddings with candidate phrase embeddings.
+- Decoder Hungarian matching uses phrase similarity, L1 and GSIoU, including auxiliary layers.
 
-There is no proposal selection, decoder text path, or box-to-phrase lookup.
-Detections contain boxes and objectness scores. Caption-span prediction and
-region-text supervision remain outside the decoder. CLIP contextualizes the
-caption, but PAN receives only pooled selected spans, not an all-token mixture.
+There is no proposal selection or decoder text cross-attention. Each query emits
+one box with its best candidate phrase and similarity score. CLIP contextualizes
+the caption, but PAN and decoder heads receive only pooled selected spans, not
+an all-token mixture. An empty candidate set emits no scored detections.
 
 ## Configuration
 
@@ -32,26 +33,21 @@ for the target CUDA version.
 ```yaml
 model:
   num_queries: 100
+  text:
+    max_candidate_spans: 8
+    min_span_confidence: 0.25
 ```
 
 Both entrypoints accept `--num-queries 200` or `--set model.num_queries=200`.
 Keep this positive integer consistent for training, resume and evaluation.
 Ground-truth class lists are not model inputs.
 
-Remove obsolete `model.query_mode`, `model.dynamic_queries`,
-`loss.weights.encoder_objectness`, and `training.metrics.seed_topk` settings.
-Also remove `training.phases.decoder_handoff`, encoder L1/GSIoU weights and any
-`auxiliary_start`/`auxiliary_end` keys. Remove the old global
-`scheduler.step_drop_last_epochs` to use the per-run 10% default, or explicitly
-set it for the phase being launched. Other data and optimizer settings remain.
-Replace `loss.matcher.token` with `loss.matcher.objectness` and
-`loss.weights.decoder_token` with `loss.weights.decoder_objectness` (both 1.0).
-Remove `training.phases.localization.decoder_token_scale` if present.
-Replace `loss.weights.encoder_token` and `encoder_intermediate_token` with
-`encoder_span: 1.0` and `pan_region_text: 1.0`; remove
-`loss.encoder_token_negative_ratio`. There are no spatial token heads or token
-matching losses in this design.
-Checkpoints from the previous architecture cannot initialize or resume this design.
+`max_candidate_spans` limits phrases per caption, not object instances; multiple
+queries may match the same phrase. `min_span_confidence` filters candidate BIO
+span scores. Both are configurable through the existing `--set` argument.
+Decoder phrase weights use `loss.matcher.phrase` and
+`loss.weights.decoder_phrase`. Focal parameters use `loss.focal.alpha` and
+`loss.focal.gamma`. Encoder weights remain `encoder_span` and `pan_region_text`.
 
 ## Training
 
@@ -62,9 +58,12 @@ compared with annotated phrase embeddings. These boxes are loss targets only;
 they are not predictions or decoder proposals.
 
 Phase 1 training uses annotated phrases as PAN prompts while the span predictor
-learns. Validation always uses predicted spans. Phase 2 uses predicted spans for
-both training and validation, while retaining the span and region-text losses.
+learns. Validation always uses predicted candidate spans. Phase 2 uses predicted
+candidates for both training and validation, retaining the span and region-text losses.
 No annotated spans are accepted as model inputs during validation or joint training.
+Matched objects whose annotated span is absent from the candidates receive box
+supervision but no phrase loss. Unmatched queries are negative for every valid
+candidate. No-candidate batches still receive box supervision.
 
 The template defaults below remain configurable per run:
 
@@ -80,7 +79,8 @@ active during joint training (scale 0.5), alongside decoder supervision. The enc
 is 0.25 and the decoder LR multiplier is 1.0.
 CLIP remains frozen by default.
 
-Decoder objectness/L1/GSIoU coefficients are **1/5/2**; no-object is **0.1**.
+Decoder phrase/L1/GSIoU coefficients are **1/5/2**; sigmoid focal loss uses
+alpha **0.25** and gamma **2.0** by default.
 Every intermediate decoder output receives the same 1/5/2 supervision at fixed
 auxiliary weight **1.0**, without a ramp or division by decoder depth. GSIoU remains
 Gv2's, not an exact copy of original MDETR's box loss.
@@ -120,16 +120,22 @@ python -u evaluate.py --config configs/gv2_dota_learned.yaml \
 `val` is the fixed internal holdout. `test` is the original dataset `val/`,
 reserved for final evaluation. Test loading checks checkpoint split provenance;
 it does not recreate a training split. Class-agnostic evaluation treats every
-annotated object as one foreground category and ranks boxes by objectness,
-without phrase assignment or NMS. COCO AP keeps its standard maxDets=100;
+annotated object as one foreground category and ranks each box by its highest
+valid phrase score, ignoring phrase identity for AP. No NMS is applied.
+COCO AP keeps its standard maxDets=100;
 custom Recall@Q uses the actual decoder query count and class-agnostic, one-to-one
 matching at the configured IoU threshold (default 0.5), not COCO AR.
 Encoder metrics are exact-span precision, recall and F1; `span_exact_accuracy`
 requires the complete predicted phrase set to match a caption's annotated set.
+These metrics use greedy BIO predictions. `candidate_span_recall` measures the
+fraction of unique annotated spans retained in the candidate set.
 `pan_region_text_accuracy` measures top-1 phrase retrieval from pooled annotated
 regions against the batch phrase set; it is not box IoU or a pointing metric.
-Decoder IoU and box recall still measure localization. Joint checkpoints are selected
-by `class_agnostic_AP`; class-aware AP checkpoints cannot resume with this metric.
+Decoder IoU and box recall still measure localization. `decoder_phrase_accuracy`
+measures correct top-1 phrase selection among matched objects whose annotated
+span is available; missing candidates affect candidate recall, not this denominator.
+It is omitted when no matched object has an available phrase. Joint checkpoints are
+selected by `class_agnostic_AP`.
 
 `tools/diagnostic_testing.py` supports checkpoint snapshots, collection, cached
 analysis, class-agnostic evaluation, visualization, augmentation inspection and small training

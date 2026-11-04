@@ -1,4 +1,4 @@
-"""Caption phrase extraction and text-guided PAN fusion for class-agnostic detection."""
+"""Caption-span extraction, text-guided PAN fusion, and phrase-scored box prediction."""
 from __future__ import annotations
 
 import math
@@ -8,7 +8,9 @@ import torch
 from torch import nn
 
 from ..data.collate import NestedTensor
-from ..data.phrase_token_targets import build_span_targets, decode_spans, pool_spans
+from ..data.phrase_token_targets import (
+    build_span_targets, decode_candidate_spans, decode_spans, pool_spans,
+)
 from .backbone import CSPDarknetBackbone
 from .fusion import PANNeck
 from .grounding import CaptionSpanPredictor
@@ -42,12 +44,16 @@ class MDETRGv2(nn.Module):
         rope_base: float,
         rope_scale: float,
         num_queries: int = 100,
+        max_candidate_spans: int = 8,
+        min_span_confidence: float = 0.25,
     ) -> None:
         super().__init__()
         if isinstance(num_queries, bool) or not isinstance(num_queries, int) or num_queries < 1:
             raise ValueError("num_queries must be a positive integer.")
         if num_feature_levels != 3:
             raise ValueError("MDETR-Gv2 only supports P3/P4/P5.")
+        self.max_candidate_spans = max_candidate_spans
+        self.min_span_confidence = min_span_confidence
 
         self.backbone = CSPDarknetBackbone(
             backbone_name,
@@ -125,7 +131,12 @@ class MDETRGv2(nn.Module):
         text = self.text(captions, samples.tensors.device)
         span_logits = self.span_predictor(text.token_features)
         predicted_spans = decode_spans(span_logits, text.valid_token_mask)
-        fusion_spans = predicted_spans
+        candidate_spans = decode_candidate_spans(
+            span_logits, text.valid_token_mask,
+            max_candidate_spans=self.max_candidate_spans,
+            min_span_confidence=self.min_span_confidence,
+        )
+        fusion_spans = candidate_spans
         if phrase_spans is not None:
             _, annotated = build_span_targets(
                 [{"phrase_spans": spans} for spans in phrase_spans], text.offsets, text.valid_token_mask,
@@ -156,6 +167,9 @@ class MDETRGv2(nn.Module):
             "memory": memory,
             "span_logits": span_logits,
             "pred_spans": predicted_spans,
+            "candidate_spans": candidate_spans,
+            "phrase_features": phrase_features,
+            "phrase_mask": phrase_mask,
             "pan_features": fused_pyramid,
             "region_text_scale": self.region_text_logit_scale.clamp(max=math.log(100.0)).exp(),
         }
@@ -166,6 +180,7 @@ class MDETRGv2(nn.Module):
         return {
             "span_logits": state["span_logits"],
             "pred_spans": state["pred_spans"],
+            "candidate_spans": state["candidate_spans"],
             "text_features": text.token_features,
             "pan_outputs": {
                 "features": state["pan_features"],
@@ -206,24 +221,28 @@ class MDETRGv2(nn.Module):
             spatial_shapes=multiscale.spatial_shapes,
             level_start_index=multiscale.level_start_index,
             valid_ratios=multiscale.valid_ratios,
+            phrase_features=state["phrase_features"],
+            phrase_mask=state["phrase_mask"],
         )
 
         aux_outputs = [
             {
                 "pred_boxes": boxes,
-                "pred_objectness_logits": objectness_logits,
+                "pred_phrase_logits": phrase_logits,
+                "phrase_mask": state["phrase_mask"],
                 "query_mask": queries.query_mask,
             }
-            for boxes, objectness_logits in zip(
+            for boxes, phrase_logits in zip(
                 decoded.boxes[:-1],
-                decoded.objectness_logits[:-1],
+                decoded.phrase_logits[:-1],
             )
         ]
 
         return {
             **self._encoder_public_outputs(state),
             "pred_boxes": decoded.boxes[-1],
-            "pred_objectness_logits": decoded.objectness_logits[-1],
+            "pred_phrase_logits": decoded.phrase_logits[-1],
+            "phrase_mask": state["phrase_mask"],
             "query_mask": queries.query_mask,
             "aux_outputs": aux_outputs,
             "initial_reference_points": decoded.initial_reference_points,

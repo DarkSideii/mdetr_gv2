@@ -1,4 +1,4 @@
-"""Caption-span and PAN region-text supervision with class-agnostic decoder losses."""
+"""Caption-span, PAN alignment, and phrase-aware decoder supervision."""
 from __future__ import annotations
 
 import math
@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from torch import nn
 from torchvision.ops import roi_align
 
-from ..data.phrase_token_targets import build_span_targets, pool_spans
+from ..data.phrase_token_targets import build_span_targets, match_candidate_spans, pool_spans
 from .box_ops import box_cxcywh_to_xyxy, normalized_cxcywh_to_absolute_xyxy
 from .gsiou import aligned_gsiou_loss
 from .matcher import HungarianMatcher
@@ -39,9 +39,9 @@ class SetCriterion(nn.Module):
     def __init__(
         self, matcher: HungarianMatcher, *, image_size: int = 704,
         encoder_span_weight: float = 1.0, pan_region_text_weight: float = 1.0,
-        decoder_objectness_weight: float = 1.0, decoder_l1_weight: float = 5.0,
+        decoder_phrase_weight: float = 1.0, decoder_l1_weight: float = 5.0,
         decoder_gsiou_weight: float = 2.0, decoder_auxiliary_weight: float = 1.0,
-        no_object_weight: float = 0.1,
+        focal_alpha: float = 0.25, focal_gamma: float = 2.0,
         gsiou_gamma: float = -3.0, gsiou_kappa: float = 16.0,
     ) -> None:
         super().__init__()
@@ -49,15 +49,17 @@ class SetCriterion(nn.Module):
         weights = {
             "encoder_span_weight": encoder_span_weight,
             "pan_region_text_weight": pan_region_text_weight,
-            "decoder_objectness_weight": decoder_objectness_weight, "decoder_l1_weight": decoder_l1_weight,
+            "decoder_phrase_weight": decoder_phrase_weight, "decoder_l1_weight": decoder_l1_weight,
             "decoder_gsiou_weight": decoder_gsiou_weight,
             "decoder_auxiliary_weight": decoder_auxiliary_weight,
-            "no_object_weight": no_object_weight,
         }
         for name, value in weights.items():
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{name} must be finite and non-negative.")
             setattr(self, name, float(value))
+        if not 0 <= focal_alpha <= 1 or not math.isfinite(focal_gamma) or focal_gamma < 0:
+            raise ValueError("Focal alpha must be in [0, 1] and gamma finite and non-negative.")
+        self.focal_alpha, self.focal_gamma = float(focal_alpha), float(focal_gamma)
         self.gamma, self.kappa = float(gsiou_gamma), float(gsiou_kappa)
 
     @staticmethod
@@ -134,17 +136,27 @@ class SetCriterion(nn.Module):
         correct = positive.gather(1, logits.detach().argmax(-1, keepdim=True)).sum()
         return loss, {"correct": correct, "count": len(regions)}
 
-    def _objectness_loss(
+    def _phrase_loss(
         self, outputs: dict[str, torch.Tensor],
         indices: list[tuple[torch.Tensor, torch.Tensor]],
+        phrase_targets: list[torch.Tensor],
     ) -> torch.Tensor:
-        logits = outputs["pred_objectness_logits"].float()
+        logits = outputs["pred_phrase_logits"].float()
         labels = torch.zeros_like(logits)
-        for batch_index, (source, _) in enumerate(indices):
-            labels[batch_index, source] = 1.0
-        weights = torch.where(labels.bool(), 1.0, self.no_object_weight) * outputs["query_mask"]
+        supervised = outputs["query_mask"].clone()
+        for batch_index, (source, destination) in enumerate(indices):
+            phrase_ids = phrase_targets[batch_index][destination]
+            available = phrase_ids >= 0
+            labels[batch_index, source[available], phrase_ids[available]] = 1.0
+            # Missing phrases retain box supervision, not background labels.
+            supervised[batch_index, source[~available]] = False
+        valid = supervised.unsqueeze(-1) & outputs["phrase_mask"].unsqueeze(1)
+        probability = logits.sigmoid()
         loss = F.binary_cross_entropy_with_logits(logits, labels, reduction="none")
-        return (loss * weights).sum() / weights.sum().clamp_min(1e-6)
+        probability_correct = probability * labels + (1 - probability) * (1 - labels)
+        alpha = self.focal_alpha * labels + (1 - self.focal_alpha) * (1 - labels)
+        loss = alpha * (1 - probability_correct).pow(self.focal_gamma) * loss
+        return loss.masked_fill(~valid, 0.0).sum() / labels.sum().clamp_min(1)
 
     def _box_losses(
         self, outputs: dict[str, torch.Tensor], targets: list[dict[str, Any]],
@@ -169,12 +181,12 @@ class SetCriterion(nn.Module):
 
     def _compute_set_losses(
         self, outputs: dict[str, torch.Tensor], targets: list[dict[str, Any]],
-        prefix: str,
+        prefix: str, phrase_targets: list[torch.Tensor],
     ) -> tuple[dict[str, torch.Tensor], list[tuple[torch.Tensor, torch.Tensor]]]:
-        indices = self.matcher(outputs, targets)
+        indices = self.matcher(outputs, targets, phrase_targets=phrase_targets)
         l1, gsiou = self._box_losses(outputs, targets, indices)
         losses = {f"{prefix}l1": l1, f"{prefix}gsiou": gsiou}
-        losses[f"{prefix}objectness"] = self._objectness_loss(outputs, indices)
+        losses[f"{prefix}phrase"] = self._phrase_loss(outputs, indices, phrase_targets)
         return losses, indices
 
     def forward(
@@ -189,8 +201,10 @@ class SetCriterion(nn.Module):
         matches = {}
         zero = outputs["span_logits"].float().sum() * 0.0
         encoder_total = decoder_total = zero
+        labels, object_spans = build_span_targets(
+            targets, outputs["text_offsets"], outputs["valid_token_mask"],
+        )
         if scales.encoder > 0:
-            labels, object_spans = build_span_targets(targets, outputs["text_offsets"], outputs["valid_token_mask"])
             losses["encoder_span"] = self._span_loss(outputs["span_logits"], labels)
             losses["pan_region_text"], region_metrics = self._region_text_loss(outputs, targets, object_spans)
             encoder_total = scales.encoder * (
@@ -202,25 +216,31 @@ class SetCriterion(nn.Module):
         if scales.decoder > 0:
             if "pred_boxes" not in outputs:
                 raise ValueError("Decoder losses were requested from encoder-only outputs.")
-            decoder_losses, indices = self._compute_set_losses(outputs, targets, "decoder_")
+            phrase_targets = match_candidate_spans(outputs["candidate_spans"], object_spans)
+            decoder_losses, indices = self._compute_set_losses(
+                outputs, targets, "decoder_", phrase_targets,
+            )
             losses.update(decoder_losses)
             matches["decoder"] = indices
             decoder_total = scales.decoder * (
-                self.decoder_objectness_weight * losses["decoder_objectness"]
+                self.decoder_phrase_weight * losses["decoder_phrase"]
                 + scales.decoder_l1 * self.decoder_l1_weight * losses["decoder_l1"]
                 + scales.decoder_gsiou * self.decoder_gsiou_weight * losses["decoder_gsiou"]
             )
             for index, auxiliary in enumerate(outputs.get("aux_outputs", [])):
                 prefix = f"aux_{index}_"
-                auxiliary_losses, _ = self._compute_set_losses(auxiliary, targets, prefix)
+                auxiliary_losses, _ = self._compute_set_losses(auxiliary, targets, prefix, phrase_targets)
                 losses.update(auxiliary_losses)
                 decoder_total = decoder_total + scales.decoder * scales.auxiliary * self.decoder_auxiliary_weight * (
-                    self.decoder_objectness_weight * losses[prefix + "objectness"]
+                    self.decoder_phrase_weight * losses[prefix + "phrase"]
                     + scales.decoder_l1 * self.decoder_l1_weight * losses[prefix + "l1"]
                     + scales.decoder_gsiou * self.decoder_gsiou_weight * losses[prefix + "gsiou"]
                 )
+            if return_matches:
+                losses["_phrase_targets"] = phrase_targets
         losses.update(loss_encoder_total=encoder_total, loss_decoder_total=decoder_total,
                       loss_total=encoder_total + decoder_total)
         if return_matches:
             losses["_matches"] = matches
+            losses["_object_spans"] = object_spans
         return losses

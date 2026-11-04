@@ -6,7 +6,6 @@ import argparse
 import hashlib
 import math
 import shutil
-import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from pathlib import Path

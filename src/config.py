@@ -1,6 +1,4 @@
-"""Load YAML configuration and typed command-line overrides. Validate the supported architecture,
-training, and data contracts.
-"""
+"""Load and validate YAML configuration and command-line overrides."""
 from __future__ import annotations
 
 import ast
@@ -89,8 +87,7 @@ def validate_config(config: dict[str, Any]) -> None:
     if dataset_type not in {"dota", "fair1m"}:
         raise ConfigError("data.dataset_type must be 'dota' or 'fair1m'.")
 
-    for key in ("model.query_mode", "model.dynamic_queries",
-                "loss.weights.encoder_objectness", "training.metrics.seed_topk"):
+    for key in ("model.query_mode", "model.dynamic_queries", "training.metrics.seed_topk"):
         if get(config, key) is not None:
             raise ConfigError(f"Remove {key}; this branch uses learned queries only.")
     num_queries = get(config, "model.num_queries", 100)
@@ -148,6 +145,13 @@ def validate_config(config: dict[str, Any]) -> None:
         raise ConfigError(
             "optimizer.lr_text_encoder must be positive when model.text.frozen=false."
         )
+    max_spans = get(config, "model.text.max_candidate_spans", 8)
+    if isinstance(max_spans, bool) or not isinstance(max_spans, int) or max_spans < 1:
+        raise ConfigError("model.text.max_candidate_spans must be a positive integer.")
+    confidence = get(config, "model.text.min_span_confidence", 0.25)
+    if (isinstance(confidence, bool) or not isinstance(confidence, (int, float))
+            or not math.isfinite(confidence) or not 0 <= confidence <= 1):
+        raise ConfigError("model.text.min_span_confidence must be between 0 and 1.")
 
     mode = str(get(config, "model.position.mode", "reference_rope")).casefold()
     if mode not in {"reference_rope", "sine_2d"}:
@@ -161,53 +165,34 @@ def validate_config(config: dict[str, Any]) -> None:
     if rope_base <= 1.0 or rope_scale <= 0:
         raise ConfigError("RoPE base must be > 1 and RoPE scale must be positive.")
 
-    for key in ("loss.weights.encoder_token", "loss.weights.encoder_intermediate_token",
-                "loss.encoder_token_negative_ratio"):
-        if get(config, key) is not None:
-            raise ConfigError(f"Remove {key}; use loss.weights.encoder_span and loss.weights.pan_region_text.")
-
-    obsolete_keys = (
-        "loss.weights.objectness",
-        "loss.weights.l1",
-        "loss.weights.gsiou",
-        "loss.encoder_weight",
-        "loss.auxiliary_weight",
-        "training.phase1_epochs",
-    )
-    for key in obsolete_keys:
-        if get(config, key) is not None:
-            raise ConfigError(f"{key} is obsolete; use the phase-aware loss/training keys.")
-
-    removed_encoder_keys = (
-        "loss.weights.encoder_l1",
-        "loss.weights.encoder_gsiou",
-    )
-    for key in removed_encoder_keys:
-        if get(config, key) is not None:
-            raise ConfigError(f"Remove {key}; encoder box regression was removed.")
-
-    for key in ("loss.matcher.token", "loss.weights.decoder_token",
-                "training.phases.localization.decoder_token_scale"):
-        if get(config, key) is not None:
-            raise ConfigError(f"Remove {key}; the decoder uses objectness, not caption-token predictions.")
-
-    for key in (
-        "loss.matcher.objectness",
-        "loss.weights.encoder_span",
-        "loss.weights.pan_region_text",
-        "loss.weights.decoder_objectness",
-        "loss.weights.decoder_l1",
-        "loss.weights.decoder_gsiou",
-        "loss.weights.decoder_auxiliary",
-    ):
-        value = get(config, key)
-        if value is not None:
+    loss_sections = {
+        "loss": {"matcher", "weights", "focal", "gsiou"},
+        "loss.matcher": {"phrase", "l1", "gsiou"},
+        "loss.weights": {"encoder_span", "pan_region_text", "decoder_phrase",
+                         "decoder_l1", "decoder_gsiou", "decoder_auxiliary"},
+        "loss.focal": {"alpha", "gamma"},
+        "loss.gsiou": {"gamma", "kappa"},
+    }
+    for section, allowed in loss_sections.items():
+        values = get(config, section, {})
+        if not isinstance(values, dict):
+            raise ConfigError(f"{section} must be a mapping.")
+        unknown = values.keys() - allowed
+        if unknown:
+            raise ConfigError(f"Unsupported {section} keys: {', '.join(sorted(unknown))}.")
+    for section in ("loss.matcher", "loss.weights"):
+        for key, value in get(config, section, {}).items():
             try:
                 valid = not isinstance(value, bool) and math.isfinite(float(value)) and float(value) >= 0
             except (TypeError, ValueError):
                 valid = False
             if not valid:
-                raise ConfigError(f"{key} must be a finite non-negative number.")
+                raise ConfigError(f"{section}.{key} must be a finite non-negative number.")
+    for key, default in (("alpha", 0.25), ("gamma", 2.0)):
+        value = get(config, f"loss.focal.{key}", default)
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value < 0 or (key == "alpha" and value > 1)):
+            raise ConfigError(f"Invalid loss.focal.{key}: {value!r}.")
 
     if get(config, "training.epochs") is not None:
         raise ConfigError(

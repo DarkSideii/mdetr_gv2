@@ -1,4 +1,4 @@
-"""Text-free deformable decoder over fused spatial memory."""
+"""Deformable box refinement with region-text prediction heads."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
-from ..heads import MLP
+from ..heads import MLP, TextSimilarityHead
 from ..position.reference_position import SineReferenceEmbedding
 from ..queries.learned_queries import LearnedQueryInitializer
 from ...ops import OfficialMultiScaleDeformableAttention, RoPEKeyAwareMultiScaleDeformableAttention
@@ -21,7 +21,7 @@ def inverse_sigmoid(x: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
 @dataclass
 class PointDecoderOutput:
     boxes: list[torch.Tensor]
-    objectness_logits: list[torch.Tensor]
+    phrase_logits: list[torch.Tensor]
     initial_reference_points: torch.Tensor
 
 
@@ -116,22 +116,25 @@ class LearnedPointDecoder(nn.Module):
         self.box_heads = nn.ModuleList(deepcopy(box_head) for _ in range(num_layers))
         # Start with small boxes; subsequent heads initially make no correction.
         nn.init.constant_(self.box_heads[0].layers[-1].bias[2:], -2.0)
-        objectness_head = nn.Linear(d_model, 1)
-        self.objectness_heads = nn.ModuleList(
-            deepcopy(objectness_head) for _ in range(num_layers)
-        )
+        phrase_head = TextSimilarityHead(d_model)
+        self.phrase_heads = nn.ModuleList(deepcopy(phrase_head) for _ in range(num_layers))
         self.ref_point_head = nn.Linear(d_model, 2)
         self.learned_queries = LearnedQueryInitializer(d_model, num_queries=num_queries)
 
     def forward(self, query: torch.Tensor, query_pos: torch.Tensor, query_mask: torch.Tensor, *,
                 memory: torch.Tensor, memory_padding_mask: torch.Tensor,
                 spatial_shapes: torch.Tensor, level_start_index: torch.Tensor,
-                valid_ratios: torch.Tensor) -> PointDecoderOutput:
+                valid_ratios: torch.Tensor, phrase_features: torch.Tensor,
+                phrase_mask: torch.Tensor) -> PointDecoderOutput:
+        if (phrase_features.ndim != 3 or phrase_mask.shape != phrase_features.shape[:2]
+                or phrase_features.shape[0] != query.shape[0]
+                or phrase_features.shape[2] != query.shape[2] or phrase_mask.dtype != torch.bool):
+            raise ValueError("Phrase features must be [B,P,D] with a boolean [B,P] mask.")
         current = self.ref_point_head(query_pos).sigmoid().clamp(1e-5, 1 - 1e-5)
         initial = current
         boxes, logits = [], []
-        for layer, box_head, objectness_head in zip(
-            self.layers, self.box_heads, self.objectness_heads,
+        for layer, box_head, phrase_head in zip(
+            self.layers, self.box_heads, self.phrase_heads,
         ):
             query = layer(
                 query, query_pos, reference_points=current, query_mask=query_mask,
@@ -147,7 +150,7 @@ class LearnedPointDecoder(nn.Module):
             else:
                 box = (inverse_sigmoid(current) + delta).sigmoid()
             boxes.append(box)
-            logits.append(objectness_head(features).squeeze(-1))
+            logits.append(phrase_head(features, phrase_features, phrase_mask))
             # Each head is supervised directly; reference updates stop gradients.
             current = box.detach()
         return PointDecoderOutput(boxes, logits, initial)

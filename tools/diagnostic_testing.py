@@ -28,7 +28,7 @@ from tqdm import tqdm
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 
 
 def get(mapping: dict, path: str, default=None):
@@ -104,7 +104,7 @@ def safe_mean(values) -> float | None:
 
 
 def score_values(stage: dict) -> np.ndarray:
-    return array(stage['objectness'], float)
+    return array(stage['scores'], float)
 
 
 def order_for(stage: dict, k: int | None = None) -> np.ndarray:
@@ -207,14 +207,16 @@ def oracle_outputs(targets: list[dict]) -> dict:
     device = targets[0]['boxes'].device
     n = max(len(t['boxes']) for t in targets)
     boxes = torch.zeros((len(targets), n, 4), device=device)
-    objectness = torch.full((len(targets), n), -40., device=device)
+    phrase_logits = torch.full((len(targets), n, 1), -40., device=device)
+    phrase_mask = torch.ones((len(targets), 1), dtype=torch.bool, device=device)
     active = torch.zeros((len(targets), n), dtype=torch.bool, device=device)
     for b, target in enumerate(targets):
         count = len(target['boxes'])
         boxes[b, :count] = target['boxes']
-        objectness[b, :count] = 40.
+        phrase_logits[b, :count] = 40.
         active[b, :count] = True
-    return dict(pred_boxes=boxes, pred_objectness_logits=objectness, query_mask=active)
+    return dict(pred_boxes=boxes, pred_phrase_logits=phrase_logits,
+                phrase_mask=phrase_mask, query_mask=active)
 
 
 def cmd_sanity(args) -> None:
@@ -407,23 +409,24 @@ def load_model(cp: dict, config: dict, device, *, allow_encoder_pretrain: bool =
     return model.to(device).eval()
 
 
-def pack_stage(boxes, objectness, size, query_indices) -> dict:
+def pack_stage(boxes, scores, size, query_indices, phrase_indices) -> dict:
     from src.losses.box_ops import normalized_cxcywh_to_absolute_xyxy
     if not torch.isfinite(boxes).all():
         raise ValueError('Non-finite model boxes.')
-    if not torch.isfinite(objectness).all():
-        raise ValueError('Non-finite objectness probabilities.')
+    if not torch.isfinite(scores).all():
+        raise ValueError('Non-finite phrase probabilities.')
     raw = normalized_cxcywh_to_absolute_xyxy(boxes, size)
     return dict(boxes=raw.clamp(0, size - 1).detach().float().cpu(),
                 raw_boxes=raw.detach().float().cpu(),
-                objectness=objectness.detach().float().cpu(),
-                no_object=(1. - objectness).detach().float().cpu(),
+                scores=scores.detach().float().cpu(),
+                phrase_indices=phrase_indices.detach().cpu(),
                 query_indices=query_indices.detach().cpu())
 
 
 @torch.no_grad()
 def collect_pass(model, dataset, device, precision: str, batch_size: int, iou_threshold: float = .5):
     from src.engine.evaluator import CocoHBBAccumulator
+    from src.postprocess import postprocess_detections
     from src.utils import move_targets_to_device
     size = dataset.image_size
     acc = CocoHBBAccumulator(image_size=size, iou_threshold=iou_threshold)
@@ -436,16 +439,21 @@ def collect_pass(model, dataset, device, precision: str, batch_size: int, iou_th
         targets = move_targets_to_device(targets, device)
         with autocast(device, precision):
             outputs = model(samples.to(device), captions)
-        objectness = outputs['pred_objectness_logits'].float().sigmoid()
+        detections = postprocess_detections(outputs, image_size=size)
         acc.update(outputs=outputs, targets=targets)
         for b, (target, caption) in enumerate(zip(targets, captions)):
             image_id = int(target['image_id'])
             source = paths[image_id]
             if target['file_name'] != source.image_path.name:
                 raise ValueError('Target image ID/filename mapping disagrees with the dataset record.')
-            active = torch.nonzero(outputs['query_mask'][b], as_tuple=False).flatten()
+            active = torch.tensor([p['query_index'] for p in detections[b]], dtype=torch.long,
+                                  device=outputs['pred_boxes'].device)
+            scores = torch.tensor([p['score'] for p in detections[b]], dtype=torch.float32,
+                                  device=active.device)
+            phrase_indices = torch.tensor([p['phrase_index'] for p in detections[b]], dtype=torch.long,
+                                          device=active.device)
             stages = {'decoder': pack_stage(
-                outputs['pred_boxes'][b, active], objectness[b, active], size, active,
+                outputs['pred_boxes'][b, active], scores, size, active, phrase_indices,
             )}
             gt = dict(boxes=target['boxes_abs'].detach().float().cpu(),
                       difficulty=target['difficulty'].detach().cpu())
@@ -454,7 +462,7 @@ def collect_pass(model, dataset, device, precision: str, batch_size: int, iou_th
                 raise ValueError('GT normalized cxcywh and absolute xyxy disagree.')
             records.append(dict(image_id=image_id, file_name=target['file_name'], image_path=str(source.image_path),
                                 image_sha256=sha256(source.image_path), caption=caption, gt=gt, stages=stages,
-                                active_queries=len(active),
+                                active_queries=int(outputs['query_mask'][b].sum()),
                                 max_query_slots=int(outputs['query_mask'].shape[1]),
                                 annotation_sha256=sha256(source.annotation_path)))
     if not records:
@@ -468,7 +476,7 @@ def collect_pass(model, dataset, device, precision: str, batch_size: int, iou_th
         if (x['image_id'] != y['image_id'] or x['category_id'] != y['category_id']
                 or not np.allclose(x['bbox'], y['bbox'], atol=1e-3)
                 or not np.isclose(x['score'], y['score'], atol=1e-6, rtol=1e-4)):
-            raise ValueError('Diagnostic export differs from repository box/objectness conversion.')
+            raise ValueError('Diagnostic export differs from repository box/phrase-score conversion.')
     cap = required_cap(ground_truth)
     oracle_result, _ = coco_eval(ground_truth, perfect_predictions(ground_truth), cap)
     if oracle_result['AP'] is None or oracle_result['AP'] < .999:
@@ -549,7 +557,7 @@ def prediction_audit(cache: dict):
                 status = 'background'
             rows.append(dict(image=r['file_name'], image_id=r['image_id'], query=int(stage['query_indices'][p]),
                               rank=rank, score=float(stage_scores[p]),
-                              no_object=float(stage['no_object'][p]),
+                              phrase_index=int(stage['phrase_indices'][p]),
                               best_iou=best_iou,
                               width=float(stage['boxes'][p, 2] - stage['boxes'][p, 0]),
                               height=float(stage['boxes'][p, 3] - stage['boxes'][p, 1]),
@@ -563,7 +571,7 @@ def prediction_audit(cache: dict):
     summaries = []
     for status, group in sorted(groups.items()):
         summary = dict(status=status, predictions=len(group))
-        for name in ('score', 'no_object', 'best_iou'):
+        for name in ('score', 'best_iou'):
             values = [r[name] for r in group if r[name] is not None]
             if values:
                 p10, median, p90 = map(float, np.percentile(values, [10, 50, 90]))
@@ -586,7 +594,7 @@ def cmd_analyze(args) -> None:
             for key in ('AP', 'AP50', 'AP75'):
                 if not np.isclose(metrics[key], cache['repository_metrics'][key], atol=1e-6):
                     raise RuntimeError(f'Cached {key} differs from the repository evaluator. Stop.')
-        sweep.append(dict(variant=name, score='objectness', nms=nms, **metrics))
+        sweep.append(dict(variant=name, score='max_phrase_similarity', nms=nms, **metrics))
     stage_rows, ceilings = recall_tables(cache)
     predictions, queries, confidence = prediction_audit(cache)
     direct, ev = coco_eval(gt, perfect_predictions(gt), required_cap(gt))
@@ -605,7 +613,7 @@ def cmd_analyze(args) -> None:
                                         score_sweep=sweep, stage_recall=stage_rows,
                                         annotation_ignore_requested=requested_ignore,
                                         annotation_ignore_effective=ignored,
-                                        recall_rule=f'Top-Q per image; objectness-ordered, class-agnostic one-to-one at IoU {cache["iou_threshold"]:g}.',
+                                        recall_rule=f'Top-Q per image; phrase-score-ordered, class-agnostic one-to-one at IoU {cache["iou_threshold"]:g}.',
                                         oracle_rule='Maximum-cardinality diagnostic matching, not a deployable score.',
                                         audit_rule='All non-crowd annotations; error labels are diagnostic heuristics.'))
     print('\nClass-agnostic variant        AP       AP50     AP75')
@@ -872,9 +880,6 @@ def run_probe(cp, config, training, evaluation, args, out: Path, *, memorize: bo
     torch.save(last_cache, out / 'final_predictions.pt')
     write_json(out / 'result.json', dict(initial=log[0], final=log[-1],
                                         best_AP=max(float(r['AP']) for r in log), diagnostic_only=True))
-    del model, criterion, optimizer
-    if device.type == 'cuda':
-        torch.cuda.empty_cache()
     return log
 
 

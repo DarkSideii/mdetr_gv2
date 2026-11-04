@@ -71,9 +71,9 @@ class CocoHBBAccumulator:
     def update(
         self, *, outputs: dict[str, Any], targets: list[dict[str, Any]],
     ) -> None:
-        required = ("pred_objectness_logits", "pred_boxes", "query_mask")
+        required = ("pred_phrase_logits", "phrase_mask", "pred_boxes", "query_mask")
         if not all(key in outputs for key in required):
-            raise ValueError("COCO evaluation requires decoder boxes, objectness, and query masks.")
+            raise ValueError("COCO evaluation requires decoder boxes, phrase logits, and masks.")
         num_queries = int(outputs["query_mask"].shape[1])
         if self.num_queries is not None and self.num_queries != num_queries:
             raise ValueError("Decoder query count changed during evaluation.")
@@ -81,7 +81,7 @@ class CocoHBBAccumulator:
         predictions = postprocess_detections(outputs, image_size=self.image_size)
         if len(targets) != len(predictions):
             raise ValueError("Target batch does not match decoder outputs.")
-        for b, target in enumerate(targets):
+        for target, image_predictions in zip(targets, predictions):
             image_id = int(target["image_id"].item())
             self.ground_truth["images"].append({
                 "id": image_id, "file_name": target["file_name"],
@@ -99,7 +99,7 @@ class CocoHBBAccumulator:
                     "iscrowd": 0, "ignore": int(difficulty > 1),
                 })
                 self.annotation_id += 1
-            for prediction in predictions[b]:
+            for prediction in image_predictions:
                 x0, y0, x1, y1 = prediction["box_xyxy"]
                 self.predictions.append({
                     "image_id": image_id, "category_id": 1,

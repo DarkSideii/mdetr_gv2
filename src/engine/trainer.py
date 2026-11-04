@@ -16,7 +16,7 @@ from torch.utils.data import DataLoader
 
 from ..config import get
 from ..data.holdout import check_checkpoint_split, training_split_metadata
-from ..data.phrase_token_targets import build_span_targets
+from ..data.phrase_token_targets import build_span_targets, match_candidate_spans
 from ..losses.box_ops import box_cxcywh_to_xyxy, box_iou
 from ..losses.criterion import LossScales, SetCriterion
 from ..utils import move_targets_to_device
@@ -137,23 +137,32 @@ def _aligned_box_iou(predicted_cxcywh: torch.Tensor, target_cxcywh: torch.Tensor
     return pairwise.diagonal()
 
 
-def _add_span_metrics(accumulator, predicted, expected):
-    for prediction, truth in zip(predicted, expected):
+def _add_span_metrics(accumulator, predicted, expected, candidates):
+    for prediction, truth, selected in zip(predicted, expected, candidates):
         predicted_set = set(map(tuple, prediction.tolist()))
         expected_set = set(map(tuple, truth.tolist()))
+        candidate_set = set(map(tuple, selected.tolist()))
         correct = len(predicted_set & expected_set)
         accumulator.add_sum("span_precision", correct, len(predicted_set))
         accumulator.add_sum("span_recall", correct, len(expected_set))
         accumulator.add("span_exact_accuracy", float(predicted_set == expected_set))
+        accumulator.add_sum("candidate_span_recall", len(candidate_set & expected_set), len(expected_set))
 
 
-def _add_decoder_metrics(accumulator, *, outputs, targets, decoder_indices):
+def _add_decoder_metrics(accumulator, *, outputs, targets, decoder_indices, phrase_targets):
     for b, (source, destination) in enumerate(decoder_indices):
         if not source.numel():
             continue
         iou = _aligned_box_iou(outputs["pred_boxes"][b, source],
                                targets[b]["boxes"].to(outputs["pred_boxes"].device)[destination])
         accumulator.add_sum("decoder_box_iou", iou.sum(), iou.numel())
+        expected = phrase_targets[b][destination]
+        available = expected >= 0
+        if available.any():
+            logits = outputs["pred_phrase_logits"][b, source[available]]
+            logits = logits.masked_fill(~outputs["phrase_mask"][b].unsqueeze(0), -torch.inf)
+            correct = (logits.argmax(-1) == expected[available]).sum()
+            accumulator.add_sum("decoder_phrase_accuracy", correct, int(available.sum()))
 
 
 def _add_decoder_recall(accumulator, *, outputs, targets, iou_threshold):
@@ -168,15 +177,19 @@ def _add_decoder_recall(accumulator, *, outputs, targets, iou_threshold):
 
 
 def _collect_batch_metrics(accumulator, *, outputs, targets, criterion, iou_threshold,
-                           matches=None, region_text=None):
-    _, expected_spans = build_span_targets(targets, outputs["text_offsets"], outputs["valid_token_mask"])
-    _add_span_metrics(accumulator, outputs["pred_spans"], expected_spans)
+                           matches=None, region_text=None, phrase_targets=None, object_spans=None):
+    if object_spans is None:
+        _, object_spans = build_span_targets(targets, outputs["text_offsets"], outputs["valid_token_mask"])
+    _add_span_metrics(accumulator, outputs["pred_spans"], object_spans, outputs["candidate_spans"])
     if region_text is not None:
         accumulator.add_sum("pan_region_text_accuracy", region_text["correct"], region_text["count"])
     if "pred_boxes" in outputs:
+        if phrase_targets is None:
+            phrase_targets = match_candidate_spans(outputs["candidate_spans"], object_spans)
         indices = (matches["decoder"] if matches and "decoder" in matches
-                   else criterion.matcher(outputs, targets))
-        _add_decoder_metrics(accumulator, outputs=outputs, targets=targets, decoder_indices=indices)
+                   else criterion.matcher(outputs, targets, phrase_targets=phrase_targets))
+        _add_decoder_metrics(accumulator, outputs=outputs, targets=targets,
+                             decoder_indices=indices, phrase_targets=phrase_targets)
         _add_decoder_recall(accumulator, outputs=outputs, targets=targets, iou_threshold=iou_threshold)
 
 
@@ -203,12 +216,14 @@ def validation_summary(model, criterion, loader, device, precision, phase, loss_
             accumulator, outputs=outputs, targets=targets, criterion=criterion,
             iou_threshold=iou_threshold, matches=losses.get("_matches"),
             region_text=losses.get("_region_text"),
+            phrase_targets=losses.get("_phrase_targets"), object_spans=losses.get("_object_spans"),
         )
         if coco is not None:
             coco.update(outputs=outputs, targets=targets)
     metrics = accumulator.means()
     precision, recall = metrics.setdefault("span_precision", 0.0), metrics.setdefault("span_recall", 0.0)
     metrics["span_f1"] = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    metrics.setdefault("candidate_span_recall", 0.0)
     metrics["val_loss"] = metrics.get("val_loss_total", 0.0)
     if coco is not None:
         metrics.update(coco.compute(silent=True))
@@ -221,9 +236,9 @@ def _metric_line(label, metrics, keys):
 
 
 def _phase_metric_lines(metrics, phase) -> list[str]:
-    decoder = ["decoder_box_iou", "decoder_box_recall"]
-    decoder_losses = ["val_decoder_objectness", "val_decoder_l1", "val_decoder_gsiou"]
-    spans = ["span_precision", "span_recall", "span_f1", "span_exact_accuracy"]
+    decoder = ["decoder_box_iou", "decoder_box_recall", "decoder_phrase_accuracy"]
+    decoder_losses = ["val_decoder_phrase", "val_decoder_l1", "val_decoder_gsiou"]
+    spans = ["span_precision", "span_recall", "span_f1", "span_exact_accuracy", "candidate_span_recall"]
     pan = ["pan_region_text_accuracy"]
     if phase.name == "encoder_pretrain":
         groups = [("spans", spans), ("PAN", pan),
@@ -247,7 +262,7 @@ def _reported_metrics(metrics, phase) -> dict[str, float]:
     if phase.name != "encoder_pretrain":
         return dict(metrics)
     keys = ["val_loss", "val_encoder_span", "val_pan_region_text", "pan_region_text_accuracy",
-            "span_precision", "span_recall", "span_f1", "span_exact_accuracy"]
+            "span_precision", "span_recall", "span_f1", "span_exact_accuracy", "candidate_span_recall"]
     return {key: metrics[key] for key in keys if key in metrics}
 
 
@@ -370,8 +385,8 @@ def train(*, model: nn.Module, criterion: SetCriterion, train_loader: DataLoader
         print(f"initialized from: {initialization_source}")
     print(f"decoder={'on' if phase.run_decoder else 'off'} encoder_trainable={phase.encoder_trainable} "
           f"decoder_trainable={phase.decoder_trainable} coco_eval={phase.coco_eval}")
-    print("PAN phrases: " + ("annotated during training; predicted during validation"
-                              if phase.name == "encoder_pretrain" else "predicted during training and validation"))
+    print("PAN phrases: " + ("annotated during training; predicted candidates during validation"
+                              if phase.name == "encoder_pretrain" else "predicted candidates during training and validation"))
     metrics_path = phase_output / "metrics.csv"
     if resume is None and metrics_path.exists():
         metrics_path.unlink()

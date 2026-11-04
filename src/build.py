@@ -148,25 +148,30 @@ def build_model(config: dict[str, Any]) -> MDETRGv2:
         position_mode=str(get(config, "model.position.mode", "reference_rope")),
         rope_base=float(get(config, "model.position.rope_base", 100.0)),
         rope_scale=float(get(config, "model.position.rope_scale", 88.0)),
+        max_candidate_spans=get(config, "model.text.max_candidate_spans", 8),
+        min_span_confidence=float(get(config, "model.text.min_span_confidence", 0.25)),
     )
 
 
 def build_criterion(config: dict[str, Any]) -> SetCriterion:
     image_size = int(get(config, "data.image_size", 704))
     gamma, kappa = float(get(config, "loss.gsiou.gamma", -3.0)), float(get(config, "loss.gsiou.kappa", 16.0))
+    focal_alpha = float(get(config, "loss.focal.alpha", 0.25))
+    focal_gamma = float(get(config, "loss.focal.gamma", 2.0))
     matcher = HungarianMatcher(
-        image_size=image_size, objectness_cost=float(get(config, "loss.matcher.objectness", 1.0)),
+        image_size=image_size, phrase_cost=float(get(config, "loss.matcher.phrase", 1.0)),
         l1_cost=float(get(config, "loss.matcher.l1", 5.0)),
         gsiou_cost=float(get(config, "loss.matcher.gsiou", 2.0)), gsiou_gamma=gamma, gsiou_kappa=kappa,
+        focal_alpha=focal_alpha, focal_gamma=focal_gamma,
     )
     return SetCriterion(
         matcher, image_size=image_size,
         encoder_span_weight=float(get(config, "loss.weights.encoder_span", 1.0)),
         pan_region_text_weight=float(get(config, "loss.weights.pan_region_text", 1.0)),
-        decoder_objectness_weight=float(get(config, "loss.weights.decoder_objectness", 1.0)),
+        decoder_phrase_weight=float(get(config, "loss.weights.decoder_phrase", 1.0)),
         decoder_l1_weight=float(get(config, "loss.weights.decoder_l1", 5.0)),
         decoder_gsiou_weight=float(get(config, "loss.weights.decoder_gsiou", 2.0)),
         decoder_auxiliary_weight=float(get(config, "loss.weights.decoder_auxiliary", 1.0)),
-        no_object_weight=float(get(config, "loss.no_object_weight", 0.1)),
+        focal_alpha=focal_alpha, focal_gamma=focal_gamma,
         gsiou_gamma=gamma, gsiou_kappa=kappa,
     )

@@ -43,6 +43,8 @@ model:
     model_name: openai/clip-vit-base-patch32
     local_files_only: false
     frozen: true
+    max_candidate_spans: 8
+    min_span_confidence: 0.25
   position:
     mode: reference_rope
     rope_base: 100.0
@@ -55,17 +57,19 @@ model:
     cross_num_points: 4
 loss:
   matcher:
-    objectness: 1.0
+    phrase: 1.0
     l1: 5.0
     gsiou: 2.0
   weights:
     encoder_span: 1.0
     pan_region_text: 1.0
-    decoder_objectness: 1.0
+    decoder_phrase: 1.0
     decoder_l1: 5.0
     decoder_gsiou: 2.0
     decoder_auxiliary: 1.0
-  no_object_weight: 0.1
+  focal:
+    alpha: 0.25
+    gamma: 2.0
   gsiou:
     gamma: -3.0
     kappa: 16.0
