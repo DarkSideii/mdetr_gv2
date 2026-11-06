@@ -27,6 +27,9 @@ def _make_transforms(config: dict[str, Any], train: bool) -> GroundingTransforms
         color_jitter=float(augmentation.get("color_jitter", 0.0)),
         blur=float(augmentation.get("blur", 0.0)),
         noise_std=float(augmentation.get("noise_std", 0.0)),
+        zoom_crop_probability=float(augmentation.get("zoom_crop_probability", 0.0)),
+        zoom_crop_sizes=tuple(augmentation.get("zoom_crop_sizes", ())),
+        zoom_anneal_epochs=int(augmentation.get("zoom_anneal_epochs", 0)),
     )
 
 
