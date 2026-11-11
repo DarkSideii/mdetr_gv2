@@ -22,11 +22,19 @@ data:
     color_jitter: 0.1
     blur: 0.05
     noise_std: 0.01
+    zoom_crop_probability: 0.0
+    zoom_crop_sizes: []
+    zoom_anneal_epochs: 0
   holdout:
     fraction: 0.1
     seed: 42
+    manifest_path: outputs/gv2_dota/train_val_split.json
+  synthetic:
+    root: null
+    captions: null
+    oversample_root: null
 model:
-  num_queries: 100
+  num_queries: 300
   deformable_backend: mmcv
   use_p2: false
   d_model: 256
@@ -84,11 +92,11 @@ optimizer:
   betas: [0.9, 0.999]
   eps: 1.0e-08
 scheduler:
-  type: step
+  type: constant
   warmup_fraction: 0.0
   min_lr_ratio: 0.01
-  # Default drop tail: max(1, phase epochs // 10). Override only for a custom run.
   step_gamma: 0.1
+  step_drop_last_epochs: 20
 training:
   device: cuda
   precision: fp32
@@ -98,26 +106,18 @@ training:
   gradient_clip_norm: 0.1
   print_every: 20
   seed: 42
-  output_dir: outputs/learned_dota
+  output_dir: outputs/gv2_dota
   metrics:
     iou_threshold: 0.5
   phases:
     encoder_pretrain:
-      epochs: 200
+      epochs: 50
       encoder_lr_scale: 1.0
     joint:
-      epochs: 100
+      epochs: 200
       encoder_lr_scale: 0.25
       decoder_lr_scale: 1.0
       encoder_loss_scale: 0.5
       auxiliary_scale: 1.0
       coco_eval: true
-    localization:  # Optional Phase 3; run only when explicitly selected.
-      epochs: 10
-      encoder_lr_scale: 0.1
-      decoder_lr_scale: 1.0
-      encoder_loss_scale: 0.25
-      decoder_l1_scale: 1.0
-      decoder_gsiou_scale: 1.0
-      auxiliary_scale: 0.5
-      coco_eval: true
+

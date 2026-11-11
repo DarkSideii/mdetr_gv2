@@ -9,10 +9,9 @@ import os
 import re
 from pathlib import Path
 
-import yaml
-
 import pytest
 import torch
+import yaml
 
 from src.data.box_format import parse_hbb_annotation
 from src.data.captions import captions_for_image, load_caption_table
@@ -181,6 +180,7 @@ def test_real_caption_csvs_parse_every_row_to_five_clean_alternatives(config_nam
 
 def _split_fixture(tmp_path, dataset_type="dota"):
     import csv
+
     from PIL import Image
 
     root = tmp_path / "data"
@@ -228,6 +228,7 @@ def _split_fixture(tmp_path, dataset_type="dota"):
 @pytest.mark.parametrize("dataset_type", ["dota", "fair1m"])
 def test_holdout_groups_captions_and_transforms_without_reading_test(tmp_path, dataset_type, monkeypatch):
     from copy import deepcopy
+
     from src.build import build_dataloaders
     from src.data.holdout import source_from_chip_name
 
@@ -277,26 +278,6 @@ def test_holdout_groups_captions_and_transforms_without_reading_test(tmp_path, d
     chosen = training._select_caption(record, 0)
     assert chosen == training._select_caption(record, 0)
 
-    if dataset_type == "dota":
-        from src.data.collate import collate_grounding_batch
-        worker_loader = torch.utils.data.DataLoader(
-            training, batch_size=2, num_workers=1, persistent_workers=True,
-            collate_fn=collate_grounding_batch,
-        )
-        try:
-            training.set_epoch(0)
-            epoch0 = {t["file_name"]: t["caption"] for _, ts, _ in worker_loader for t in ts}
-            training.set_epoch(1)
-            epoch1 = {t["file_name"]: t["caption"] for _, ts, _ in worker_loader for t in ts}
-            assert epoch0.keys() == epoch1.keys()
-            assert any(epoch0[key] != epoch1[key] for key in epoch0)
-            # The parent's current epoch gives the exact same choices as workers.
-            assert epoch1 == {r.image_path.name: training._select_caption(r, i)
-                              for i, r in enumerate(training.records)}
-        finally:
-            if worker_loader._iterator is not None:
-                worker_loader._iterator._shutdown_workers()
-
     # The split is repeatable and does not change with model random seed/output path.
     other = deepcopy(config)
     other["training"].update(seed=99, output_dir=str(tmp_path / "repeat"))
@@ -309,8 +290,38 @@ def test_holdout_groups_captions_and_transforms_without_reading_test(tmp_path, d
         build_dataloaders(config)
 
 
+def test_caption_epoch_updates_reach_persistent_workers(tmp_path):
+    import socket
+
+    from src.build import build_dataloaders
+    from src.data.collate import collate_grounding_batch
+
+    try:
+        socket.socket(socket.AF_UNIX).close()
+    except PermissionError:
+        pytest.skip("DataLoader tensor IPC requires local sockets unavailable in this sandbox.")
+    training = build_dataloaders(_split_fixture(tmp_path))[0].dataset
+    loader = torch.utils.data.DataLoader(
+        training, batch_size=2, num_workers=1, persistent_workers=True,
+        collate_fn=collate_grounding_batch, multiprocessing_context="spawn", timeout=30,
+    )
+    try:
+        training.set_epoch(0)
+        epoch0 = {t["file_name"]: t["caption"] for _, targets, _ in loader for t in targets}
+        training.set_epoch(1)
+        epoch1 = {t["file_name"]: t["caption"] for _, targets, _ in loader for t in targets}
+        assert epoch0.keys() == epoch1.keys()
+        assert any(epoch0[key] != epoch1[key] for key in epoch0)
+        assert epoch1 == {record.image_path.name: training._select_caption(record, index)
+                          for index, record in enumerate(training.records)}
+    finally:
+        if loader._iterator is not None:
+            loader._iterator._shutdown_workers()
+
+
 def test_duplicate_pixels_stay_together_and_changed_inventory_is_rejected(tmp_path):
     from shutil import copyfile
+
     from src.build import build_dataloaders
     from src.data.holdout import source_from_chip_name
 
@@ -335,6 +346,7 @@ def test_duplicate_pixels_stay_together_and_changed_inventory_is_rejected(tmp_pa
 
 def test_source_manifest_override_unknown_names_and_atomic_group_sizes(tmp_path):
     from PIL import Image
+
     from src.data.dataset import Record
     from src.data.holdout import partition_training_records, source_from_chip_name
 
@@ -360,7 +372,7 @@ def test_source_manifest_override_unknown_names_and_atomic_group_sizes(tmp_path)
     )
     assert len(a) == 8 and len(b) == 4  # nearest possible; never break a 4-chip source
     assert len({i // 4 for i in b}) == 1
-    a2, b2, meta2 = partition_training_records(
+    _, b2, meta2 = partition_training_records(
         list(reversed(records)), root=tmp_path, dataset_type="dota", manifest_path=tmp_path / "split2.json"
     )
     assert meta2 == meta
@@ -381,8 +393,10 @@ def test_source_manifest_override_unknown_names_and_atomic_group_sizes(tmp_path)
 @pytest.mark.parametrize("dataset_type", ["dota", "fair1m"])
 def test_final_test_is_explicit_disjoint_and_does_not_need_training_images(tmp_path, dataset_type):
     import csv
-    from PIL import Image
     from shutil import copyfile
+
+    from PIL import Image
+
     from src.build import build_dataloaders, build_evaluation_loader
 
     config = _split_fixture(tmp_path, dataset_type)
@@ -432,6 +446,7 @@ def test_final_test_is_explicit_disjoint_and_does_not_need_training_images(tmp_p
 def test_caption_fix_keeps_membership_but_invalidates_old_caption_fingerprint(tmp_path):
     """Never silently pair fixed captions with an old run's manifest/checkpoint."""
     from dataclasses import replace
+
     from src.build import _raw_dataset
     from src.data.holdout import check_checkpoint_split, partition_training_records
 
@@ -441,7 +456,7 @@ def test_caption_fix_keeps_membership_but_invalidates_old_caption_fingerprint(tm
         f"{i}) {caption}" for i, caption in enumerate(r.captions, 1)
     ),)) for r in dataset.records]
     old_path, new_path = tmp_path / "old.json", tmp_path / "new.json"
-    kwargs = dict(root=dataset.root, dataset_type="dota", fraction=0.1, seed=42)
+    kwargs = {"root": dataset.root, "dataset_type": "dota", "fraction": 0.1, "seed": 42}
     old_train, old_val, old_meta = partition_training_records(
         old_records, manifest_path=old_path, **kwargs
     )
@@ -473,6 +488,7 @@ def test_preprocessing_uses_shared_ontology_and_label_spelling(dataset_type):
 @pytest.mark.parametrize("dataset_type", ["dota", "fair1m"])
 def test_synthetic_sources_share_online_training_transforms(tmp_path, dataset_type, monkeypatch):
     from PIL import Image
+
     from src.build import build_dataloaders
     from src.data.synthetic import attach_synthetic_data
 
@@ -508,6 +524,7 @@ def test_synthetic_sources_share_online_training_transforms(tmp_path, dataset_ty
         len(training.dataset.ontology.classes), 1))
 
     from types import SimpleNamespace
+
     from tools import diagnostic_testing as diagnostic
 
     monkeypatch.setattr(diagnostic, "load_inputs", lambda args, out: (
@@ -518,3 +535,93 @@ def test_synthetic_sources_share_online_training_transforms(tmp_path, dataset_ty
     diagnostic.cmd_samples(args)
     assert (args.out / "samples.csv").is_file()
     assert len(list(args.out.glob("oversample_*.jpg"))) == 1
+
+
+@pytest.mark.parametrize("dataset_type", ["dota", "fair1m"])
+def test_generic_templates_build_current_losses_and_two_phases(dataset_type):
+    from src.build import build_criterion
+    from src.config import load_config
+    from src.engine.trainer import build_training_phases
+
+    config = load_config(Path(__file__).resolve().parents[1] / "configs" / f"generic_{dataset_type}.yaml")
+    criterion = build_criterion(config)
+    for name, weight in config["loss"]["weights"].items():
+        assert getattr(criterion, name + "_weight") == weight
+    assert criterion.matcher.weights.phrase == config["loss"]["matcher"]["phrase"]
+    assert criterion.focal_alpha == criterion.matcher.focal_alpha == config["loss"]["focal"]["alpha"]
+    assert criterion.gamma == criterion.matcher.gamma == config["loss"]["gsiou"]["gamma"]
+    first, joint = build_training_phases(config)
+    assert [first.name, joint.name] == ["encoder_pretrain", "joint"]
+    assert first.encoder_trainable and not first.decoder_trainable and not first.run_decoder
+    assert first.loss_scales.encoder == 1 and first.loss_scales.decoder == 0
+    assert joint.encoder_trainable and joint.decoder_trainable and joint.run_decoder and joint.coco_eval
+    for phase in (first, joint):
+        assert phase.epochs == config["training"]["phases"][phase.name]["epochs"]
+
+
+def _scheduler(kind, *, epochs=50, tail=5, warmup=0):
+    from src.engine.optim import build_scheduler
+
+    optimizer = torch.optim.SGD([
+        {"params": [torch.nn.Parameter(torch.ones(1))], "lr": 0.01,
+         "base_lr": 0.01, "side": "encoder"},
+        {"params": [torch.nn.Parameter(torch.ones(1))], "lr": 0.02,
+         "base_lr": 0.02, "side": "decoder"},
+    ])
+    scheduler = build_scheduler(optimizer, total_steps=epochs * 3, warmup_steps=warmup,
+                                scheduler_type=kind, steps_per_epoch=3,
+                                step_drop_last_epochs=tail, step_gamma=0.1)
+    scheduler.set_phase_scales(encoder=0.25, decoder=1)
+    return optimizer, scheduler
+
+
+@pytest.mark.parametrize("warmup", [0, 3])
+def test_constant_scheduler_and_resume_keep_per_group_learning_rates(warmup):
+    optimizer, scheduler = _scheduler("constant", warmup=warmup)
+    for update in range(160):
+        factor = min(1, (update + 1) / warmup) if warmup else 1
+        assert [group["lr"] for group in optimizer.param_groups] == pytest.approx(
+            [0.0025 * factor, 0.02 * factor])
+        scheduler.step()
+    restored_optimizer, restored = _scheduler("constant", warmup=warmup)
+    restored.load_state_dict(scheduler.state_dict())
+    assert restored.step_count == scheduler.step_count
+    assert [group["lr"] for group in restored_optimizer.param_groups] == pytest.approx([0.0025, 0.02])
+    restored.step()
+    assert [group["lr"] for group in restored_optimizer.param_groups] == pytest.approx([0.0025, 0.02])
+
+
+@pytest.mark.parametrize("epochs,tail", [(50, 5), (200, 20), (7, 2)])
+def test_step_scheduler_drops_once_at_first_update_of_tail_epochs(epochs, tail):
+    optimizer, scheduler = _scheduler("step", epochs=epochs, tail=tail)
+    drop = (epochs - tail) * 3
+    for update in range(epochs * 3 + 6):
+        factor = 1 if update < drop else 0.1
+        assert [group["lr"] for group in optimizer.param_groups] == pytest.approx(
+            [0.0025 * factor, 0.02 * factor])
+        scheduler.step()
+    restored_optimizer, restored = _scheduler("step", epochs=epochs + 10, tail=tail)
+    restored.load_state_dict(scheduler.state_dict())
+    assert restored.drop_step == drop
+    restored.step()
+    assert [group["lr"] for group in restored_optimizer.param_groups] == pytest.approx([0.00025, 0.002])
+
+
+def test_cli_overrides_control_queries_schedule_and_fixed_split(tmp_path):
+    from src.config import load_config
+    from src.engine.trainer import build_training_phase
+
+    manifest = tmp_path / "fixed_split.json"
+    path = Path(__file__).resolve().parents[1] / "configs" / "generic_dota.yaml"
+    config = load_config(path, [
+        "model.num_queries=17", "training.phases.joint.epochs=11", "scheduler.type=constant",
+        f"data.holdout.manifest_path={manifest}", "data.synthetic.root=null",
+        "data.synthetic.oversample_root=null",
+    ])
+    assert config["model"]["num_queries"] == 17
+    assert build_training_phase(config, "joint").epochs == 11
+    assert config["scheduler"]["type"] == "constant"
+    assert config["data"]["holdout"]["manifest_path"] == str(manifest)
+    assert config["data"]["synthetic"]["root"] is None
+    assert config["data"]["synthetic"]["oversample_root"] is None
+
