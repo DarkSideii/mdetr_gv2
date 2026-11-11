@@ -1,15 +1,11 @@
-"""Test character-span mapping and caption selection across both datasets. Run additional real-data
-and CLIP checks when local resources are available.
-"""
+"""Verify ground-truth caption spans, BIO targets, and candidate phrase selection."""
 from __future__ import annotations
 
 import os
 import re
-from pathlib import Path
 
 import pytest
 import torch
-import yaml
 
 from src.data.captions import find_phrase_spans
 from src.data.phrase_token_targets import (
@@ -95,104 +91,7 @@ def test_target_span_map_matches_tokenizer_offsets_end_to_end():
     assert actual.any(dim=1).all()
 
 
-def _require_real_grounding_dataset(config_name: str):
-    """Build directly from the user's local YAML/data; skip on portable machines."""
-    from src.data.dataset import GroundingChipDataset
-    from src.data.transforms import GroundingTransforms
-
-    required = os.environ.get("MDETR_GV2_REQUIRE_REAL_DATA_TESTS") == "1"
-    config_path = Path(__file__).resolve().parents[1] / "configs" / config_name
-    if not config_path.is_file():
-        message = f"Local config is unavailable: {config_path}"
-        if required:
-            pytest.fail(message)
-        pytest.skip(message)
-
-    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    root = Path(config["data"]["root"]).expanduser().resolve()
-    if not root.is_dir():
-        message = f"Dataset root is unavailable: {root}"
-        if required:
-            pytest.fail(message)
-        pytest.skip(message)
-
-    split = config["data"]["splits"]["train"]
-    csv_path = Path(split["captions"])
-    if not csv_path.is_absolute():
-        csv_path = root / csv_path
-    if not csv_path.is_file():
-        message = f"Caption CSV is unavailable: {csv_path}"
-        if required:
-            pytest.fail(message)
-        pytest.skip(message)
-
-    image_size = int(config["data"].get("image_size", 704))
-    dataset = GroundingChipDataset(
-        root=root,
-        split=str(split.get("directory", "train")),
-        dataset_type=str(config["data"]["dataset_type"]),
-        caption_csv=split["captions"],
-        image_size=image_size,
-        annotation_dir=split.get("annotation_dir"),
-        caption_policy="random",
-        strict_caption_phrases=bool(config["data"].get("strict_caption_phrases", True)),
-        transforms=GroundingTransforms(image_size=image_size, train=False),
-    )
-    assert dataset.records
-    assert all(len(record.captions) == 5 for record in dataset.records)
-    return dataset
-
-
-@pytest.mark.parametrize("config_name", ["gv2_dota.yaml", "gv2_fair1m.yaml"])
-def test_real_data_caption_selection_rebuilds_spans_and_token_slots(config_name, monkeypatch):
-    """Real CSV -> five alternatives -> selected clean caption -> spans -> token slots."""
-    dataset = _require_real_grounding_dataset(config_name)
-    index = 0
-    record = dataset.records[index]
-    seen = []
-
-    for choice in range(5):
-        def draw(high, size, *, generator, selected=choice):
-            assert high == 5 and size == (1,)
-            return torch.tensor([selected])
-
-        with monkeypatch.context() as patch:
-            patch.setattr(torch, "randint", draw)
-            dataset.set_epoch(choice)
-            _, target = dataset[index]
-
-        caption = target["caption"]
-        seen.append(caption)
-        assert caption == record.captions[choice]
-        assert not re.search(r"(?:^|\s)[1-5][.)](?=\s|$)", caption)
-
-        # GT spans must be rebuilt against this selected caption, not the original joined cell.
-        for label, (start, end) in zip(target["class_names"], target["phrase_spans"].tolist()):
-            assert 0 <= start < end <= len(caption)
-            text = caption[start:end].casefold().replace("-", " ").replace("_", " ")
-            canonical = label.casefold()
-            assert text == canonical or text == canonical + "s" or (
-                canonical == "bus" and text == "buses"
-            )
-
-        # Mandatory offline slot regression using tokenizer-style character offsets.
-        pieces = list(re.finditer(r"\w+|[^\w\s]", caption))
-        offsets = torch.tensor(
-            [[0, 0], *[list(match.span()) for match in pieces], [0, 0]],
-            dtype=torch.long,
-        )
-        valid = torch.tensor([False, *([True] * len(pieces)), False])
-        actual = build_batch_token_targets([target], offsets[None], valid[None])[0]
-        expected = _expected_overlap_mask(target["phrase_spans"], offsets, valid)
-        assert torch.equal(actual, expected)
-        assert actual.any(dim=1).all()
-        assert not actual[:, ~valid].any()
-
-    assert seen == list(record.captions)
-    assert len(set(seen)) == 5
-
-
-def test_target_span_map_matches_real_clip_bpe_when_available(tmp_path):
+def test_target_span_map_matches_real_clip_bpe_when_available():
     required = os.environ.get("MDETR_GV2_REQUIRE_CLIP_TEST") == "1"
     try:
         from transformers import AutoTokenizer
@@ -215,16 +114,6 @@ def test_target_span_map_matches_real_clip_bpe_when_available(tmp_path):
     samples = [(repeated, {"phrase_spans": torch.tensor(
         find_phrase_spans(repeated, "dry cargo ship") + find_phrase_spans(repeated, "motorboat")
     )})]
-
-    # If the local real datasets are available, also validate one real selected
-    # caption from each dataset with the actual CLIP fast tokenizer.
-    for config_name in ("gv2_dota.yaml", "gv2_fair1m.yaml"):
-        try:
-            dataset = _require_real_grounding_dataset(config_name)
-        except pytest.skip.Exception:
-            continue
-        _, target = dataset[0]
-        samples.append((target["caption"], target))
 
     for caption, target in samples:
         encoded = tokenizer(

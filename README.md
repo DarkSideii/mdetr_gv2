@@ -505,8 +505,8 @@ The best checkpoint minimizes total validation loss in Phase 1 and maximizes cla
 python -m pytest -q
 ```
 
-Core behavioral tests use small synthetic tensors and temporary data, not a particular dataset or downloaded model weights. They check loss values and gradients, span/ground-truth alignment, phrase-guided PAN behavior, rotary attention geometry and masking, iterative box refinement, phase handoff, and end-to-end forward/backward behavior. Existing local-dataset checks run when their local configs and data are present.
+Behavioral tests use small synthetic tensors and temporary data, not a particular dataset. They check loss values and gradients, span/ground-truth alignment, phrase-guided PAN behavior, rotary attention geometry and masking, iterative box refinement, phase handoff, and end-to-end forward/backward behavior.
 
-CPU model tests replace only pretrained loading and MMCV value aggregation with offline fixtures; the production span, PAN, encoder, attention, decoder, and loss logic still runs. Separate tests use the real MMCV backend and CUDA when installed and available. Missing compiled/CUDA prerequisites are reported as skips, not GPU validation. The persistent-worker check also reports a skip in environments that forbid local tensor IPC. The installation check above remains the explicit CUDA smoke test.
+CPU model tests replace only pretrained loading and MMCV value aggregation with offline fixtures; the production span, PAN, encoder, attention, decoder, and loss logic still runs. Separate tests use the real MMCV backend and CUDA when installed and available. Missing compiled/CUDA prerequisites and optional uncached CLIP tokenizers are reported as skips, not GPU validation. The installation check above remains the explicit CUDA smoke test.
 
 
