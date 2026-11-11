@@ -1,16 +1,16 @@
 # MDETR-Gv2
 
-MDETR-Gv2 is the follow-up to **MDETR-G (Modulated Detection Transformer–Geospatial)**. It keeps end-to-end open-vocabulary phrase grounding: the detector receives only an image and a natural-language caption, predicts which caption tokens describe each object, and localizes those objects with horizontal bounding boxes.
+MDETR-Gv2 is the follow-up to **MDETR-G (Modulated Detection Transformer–Geospatial)**. It takes an image and a natural-language caption, extracts candidate object phrases, fuses their embeddings with multiscale visual features, and predicts horizontal bounding boxes with learned queries. Phrase scores use the caption's candidates rather than a fixed dataset-class classifier.
 
 ## Data
 
-The source imagery was chipped to **704 × 704** with **25% overlap** (528-pixel stride). Accepted source polygons were clipped to each chip and converted to chip-local HBB annotations:
+Images are **704 × 704** chips. The chipping utilities support **25% overlap** (528-pixel stride), clip source polygons to each chip, and convert accepted objects to chip-local HBB annotations:
 
 ```text
 x1 y1 x2 y1 x2 y2 x1 y2 class difficulty
 ```
 
-Class-labeled HBB overlays and the object classes present in each chip were sent to Gemma 4 to generate five captions per chip. The captions were then cleaned to remove directional and annotation-related wording while preserving the required object phrases.
+Caption CSVs associate each chip with one or more captions. Annotation labels are used to identify the ground-truth object phrases in those captions; dataset ontologies are not model inputs.
 
 Expected data:
 
@@ -29,18 +29,20 @@ FAIR1M_ROOT/val/images
 FAIR1M_ROOT/val/labels
 FAIR1M_ROOT/val/fair1m_val_captions.csv
 ```
-Training uses a fixed, source-grouped holdout from `train/` (approximately 90% training, 10% validation). The split approximates the original per-class object proportions and requires every configured class on both sides; otherwise it fails. Chips from the same source image and exact duplicate images stay together. The physical `val/` directory remains reserved for final testing.
 
-### Optional Phase 3 caption judging
+Training uses a fixed, source-grouped holdout from `train/` (approximately 90% training, 10% validation). The split approximates the per-class object proportions and requires every configured class on both sides; otherwise it fails. Chips from the same source image and exact duplicate images stay together. The physical `val/` directory remains reserved for final testing.
 
-For Phase 3, `tools/llm_judge.py` can review and correct captions using annotated overlays and object classes/counts from matching annotation files. It saves a separate judged CSV without changing the original.
+Set `data.holdout.manifest_path` to the existing split file when continuing an experiment or changing its output directory. Both phases must reuse that split. DOTA and FAIR1M use separate manifests.
 
-Save your judging prompt in `prompts/caption_judge.txt`, requesting `{"captions": ["..."]}` in input order. Replace `YOUR_MODEL_ID` and the example paths; `--api-key` prompts privately.
+### Optional caption judging
+
+`tools/llm_judge.py` can review captions using annotated overlays and object classes/counts from matching annotation files. It saves a separate judged CSV without changing the original.
+
+Save a judging prompt in `prompts/caption_judge.txt`, requesting `{"captions": ["..."]}` in input order. Replace `YOUR_MODEL_ID` and the example paths; `--api-key` prompts privately.
 
 ```bash
 python -m pip install openai tqdm
 
-# DOTA example
 python tools/llm_judge.py \
   --api-key \
   --model YOUR_MODEL_ID \
@@ -49,137 +51,109 @@ python tools/llm_judge.py \
   --image-dir /path/to/dota/train/overlays \
   --annotations-dir /path/to/dota/train/annotations \
   --max-retries 3
-
-# FAIR1M example
-python tools/llm_judge.py \
-  --api-key \
-  --model YOUR_MODEL_ID \
-  --prompt @prompts/caption_judge.txt \
-  --captions-csv /path/to/fair1m/train/fair1m_train_captions.csv \
-  --image-dir /path/to/fair1m/train/overlays \
-  --annotations-dir /path/to/fair1m/train/labels \
-  --max-retries 3
 ```
+
+For FAIR1M, use its caption CSV, overlays, and `labels/` directory.
 
 ## Architecture
 
 ```text
-image
-→ CSPDarknet P3/P4/P5
-→ visual-only PAN neck
-→ multimodal deformable encoder ↔ full CLIP token sequence
-→ predicted token distribution
-→ predicted phrase embedding injected back into each encoder layer
-→ dense grounding + objectness + coarse HBBs
-→ dynamic query selection
-→ standard decoder query self-attention
-→ deformable RoPE image cross-attention
-→ decoder grounding refinement + iterative HBB refinement
+image → CSPDarknet P3/P4/P5 → channel projection → deformable visual encoder
+caption → CLIP token features → BIO span prediction → candidate phrase embeddings
+encoded P3/P4/P5 + candidate phrases → text-guided PAN neck
+fused P3/P4/P5 → learned-query decoder → iterative boxes + phrase-similarity scores
 ```
 
 ### Visual path
 
-CSPDarknet produces P3, P4, and P5 features. A visual-only top-down/bottom-up PAN neck exchanges spatial detail and semantic context across the three levels. P2 is not used. The neck receives no caption, class list, phrase guide, or ground-truth span.
+CSPDarknet produces P3, P4, and P5 features. Channel projections map them to the detector dimension, and the visual encoder exchanges information across levels using deformable self-attention. P2 is not used.
+
+The text-guided `pan_neck.py` then performs top-down and bottom-up fusion. Its CSP blocks use max-sigmoid attention over selected phrase embeddings to modulate spatial features. The fused maps preserve their P3/P4/P5 spatial layouts and become the decoder's image memory.
 
 ### Text and encoder-side grounding
 
-CLIP supplies token-level caption features for sequences up to 77 tokens. Special and padding tokens are masked from grounding. CLIP is frozen by default, while its detector projection remains trainable; optional CLIP fine-tuning uses a separate learning rate.
+CLIP supplies caption-token features for sequences up to 77 tokens. Special and padding tokens are excluded from span supervision. CLIP is frozen by default; its projection and the BIO span predictor remain trainable.
 
-Every encoder layer performs multi-scale deformable visual self-attention, then predicts grounding logits over all valid caption token positions plus no-object. A soft distribution over the valid caption tokens forms a differentiable predicted phrase representation:
+BIO means **Begin, Inside, Outside** an object phrase. The predictor labels caption tokens, and candidate selection retains nonoverlapping spans using boundary-aware confidence. `model.text.max_candidate_spans` and `model.text.min_span_confidence` control selection. Each phrase embedding pools only its selected tokens; the entire caption is not pooled into a phrase.
 
-```text
-predicted_phrase = Σ token_probability × projected_caption_token_feature
-```
-The predicted no-object probability separately attenuates the phrase-fusion gate.
+Phase 1 trains the span predictor with annotated spans and trains the visual backbone, encoder, and PAN through region-text alignment. Annotated phrase embeddings guide the PAN during Phase 1 training. Validation, Phase 2 training, and inference use predicted candidates. If no candidate survives, the PAN text gate is neutral; it does not inject the whole caption.
 
-A gated residual injects that **predicted** phrase representation into the corresponding visual candidate. The next encoder layer therefore refines both the multimodal feature and its predicted phrase location. Ground-truth caption spans supervise these predictions only through the loss; they are never supplied to the model forward path.
+### Learned queries and decoder
 
-The final dense encoder candidates predict:
-
-```text
-token/span grounding
-objectness
-coarse normalized cxcywh box
-```
-
-### Dynamic queries and decoder
-
-Candidates are ranked using objectness multiplied by predicted grounding confidence. The selected encoder features and coarse boxes become image-dependent decoder queries; no fixed learned query table is used.
-
-The default selector uses a maximum of 500 query slots, a minimum of 50 active queries, a score threshold of 0.05, and one diversity seed per predicted caption token before filling remaining slots from the global ranking. Query tensors are padded to the configured maximum, and inactive slots are masked during decoder processing.
+The decoder uses a configurable number of learned positional queries with zero initial content. It does not select encoder proposals or receive encoder-predicted boxes.
 
 Each decoder layer uses:
 
-1. standard multi-head self-attention between active object queries, using the current reference box as an additive query position;
-2. deformable RoPE cross-attention to encoded P3–P5 image memory;
-3. a fresh prediction over the full caption tokens and predicted-phrase fusion;
-4. a feed-forward network;
-5. iterative box refinement.
+1. standard multi-head query self-attention;
+2. deformable cross-attention to the fused P3/P4/P5 memory;
+3. a feed-forward network;
+4. its own box-refinement and phrase-similarity heads.
 
-Inactive padded dynamic queries are masked. Decoder phrase grounding is recomputed rather than copied unchanged from the encoder. Encoder objectness ranks candidate seeds; final detections use decoder grounding confidence without multiplying encoder objectness, and no NMS is applied.
+Initial 2D reference centers are predicted from learned query positions. The first box head predicts center offsets and width/height; later layers refine all four coordinates in inverse-sigmoid space. Detached boxes become the next layer's 4D attention references, so sampling offsets scale with the current box dimensions.
+
+A text-similarity head compares each query feature with the selected phrase embeddings. There is no binary objectness head, full-caption token head, or text cross-attention inside the decoder. Unmatched queries are trained to score low for every valid candidate. Inference keeps one box per query, scored by its highest-scoring phrase, without NMS.
 
 ### Deformable Q/K RoPE
 
-In `reference_rope` mode, the custom attention path preserves the corrected design:
+In `reference_rope` mode:
 
-- Q is rotated at the query/reference coordinate;
-- projected K is sampled at the actual deformable sampling coordinate;
-- sampled K is rotated at that coordinate;
-- attention weights use the RoPE Q·K score plus the learned deformable bias;
-- MMCV performs the weighted deformable value aggregation.
+- Q is rotated at the query/reference center;
+- projected K is sampled at the deformable sampling locations;
+- sampled K is rotated at those locations;
+- attention weights combine the rotary Q·K score and learned deformable bias;
+- MMCV performs weighted value aggregation.
 
-The standard `sine_2d` fallback uses the official MMCV `MultiScaleDeformableAttention` module directly.
+RoPE coordinates account for feature-level valid ratios so padding does not change the positional frame. Both encoder self-attention and decoder image cross-attention use this path. Decoder query self-attention remains standard MHA. The `sine_2d` alternative uses the official MMCV deformable-attention module.
 
 ## Matching and losses
 
-Dense encoder matching is performed over all valid encoder candidates and uses grounding plus box geometry:
+Phase 1 uses two encoder-side objectives:
+
+- `encoder_span`: BIO cross-entropy over valid caption tokens;
+- `pan_region_text`: contrastive alignment between PAN features pooled from annotated object regions and their phrase embeddings.
+
+No encoder coarse-box or objectness losses are used.
+
+Phase 2 adds one-to-one Hungarian matching with:
 
 ```text
-1.0 × token/span cost
-5.0 × L1 cost
-2.0 × GSIoU cost
+1.0 × phrase classification cost
+5.0 × L1 box cost
+2.0 × GSIoU box cost
 ```
 
-Objectness is intentionally excluded from Hungarian matching.
-After dense matching:
+The default base loss weights are:
 
 ```text
-matched candidates         → objectness target 1
-unmatched valid candidates → objectness target 0
-```
-
-The base loss weights deliberately prioritize encoder grounding during its standalone phase:
-
-```text
-encoder final token/span                2.0
-encoder intermediate token/span         0.5 per earlier encoder layer
-encoder objectness                      2.0
-encoder coarse-box L1                   2.5
-encoder coarse-box GSIoU                1.0
-decoder token/span                      1.0
+encoder BIO span                         1.0
+PAN region-text alignment                1.0
+decoder phrase focal loss               1.0
 decoder L1                              5.0
 decoder GSIoU                           2.0
+decoder auxiliary-layer scale           1.0
 ```
-`encoder_intermediate_token` is applied independently to every non-final encoder layer. With the default three-layer encoder, each of the two earlier layers receives a token/span loss weight of 0.5. These intermediate grounding losses are summed and are not averaged or divided by encoder depth.
 
-The encoder still receives coarse-box losses because its boxes initialize the dynamic decoder queries, but those localization weights are reduced so phrase-location learning remains the Phase 1 priority. L1 uses normalized cxcywh; GSIoU uses absolute 704-pixel box dimensions. Decoder token loss supervises every active unmatched query as no-object (weight 0.1), including auxiliary layers; padding is excluded. The encoder retains hard-negative mining.
+Phrase supervision uses sigmoid focal loss with configurable alpha and gamma. Invalid phrases and inactive queries are masked. A target missing from the predicted phrase candidates still receives box supervision; it does not acquire an invented phrase target. L1 uses normalized cxcywh, while GSIoU uses absolute image-space dimensions. Each auxiliary decoder layer receives its own matching and losses.
+
+During joint training, encoder-side losses are scaled by 0.5 and encoder learning rates by 0.25; decoder learning rates and auxiliary supervision retain scale 1.0. These values are configurable.
 
 ## Configuration
 
-The repository provides generic YAML configuration templates.
+The repository provides generic templates:
 
 ```text
 configs/generic_dota.yaml
 configs/generic_fair1m.yaml
 ```
-Create local training configurations from the templates that indicate dataset paths, model depth, deformable sample points, position mode, dynamic-query settings, losses, learning rates, and training options. 
+
+Create local configurations and edit dataset paths, caption filenames, and the split-manifest path:
 
 ```bash
 cp configs/generic_dota.yaml configs/gv2_dota.yaml
 cp configs/generic_fair1m.yaml configs/gv2_fair1m.yaml
 ```
-Then edit the data.root path in each local file for the dataset location on the current machine. The local gv2_dota.yaml and gv2_fair1m.yaml files are ignored by Git so machine-specific paths and experimental changes are not committed.
 
+These local configuration filenames are ignored by Git. Templates expose model depth, sample counts, query count, span candidates, losses, learning rates, and augmentation without embedding a dataset vocabulary. They use 300 queries, 50 Phase 1 epochs, and 200 joint-training epochs; these are configurable starting settings, not fixed model requirements.
 
 Common overrides:
 
@@ -187,14 +161,13 @@ Common overrides:
 python train.py \
   --config configs/gv2_fair1m.yaml \
   --phase joint \
+  --num-queries 300 \
   --encoder-layers 3 \
   --decoder-layers 6 \
   --encoder-points 4 \
   --decoder-cross-points 4 \
   --position-mode reference_rope
 ```
-
-Decoder query self-attention is standard MHA, so `decoder.self_num_points` and `--decoder-self-points` no longer exist.
 
 Any YAML key can also be overridden:
 
@@ -216,9 +189,11 @@ python train.py \
   --lr-text-encoder 1e-6
 ```
 
+Online augmentation keeps images and boxes synchronized. Optional zoom is controlled by `zoom_crop_probability`, sorted `zoom_crop_sizes`, and `zoom_anneal_epochs` under `data.augmentation`. It crops only when every annotated box fits and resizes the crop back to 704 × 704, preserving objects and caption targets. Annealing progressively removes smaller crop sizes; include 704 as the final size to end at the original view. Validation and inference do not use random augmentation.
+
 ## Installation
 
-These commands target the DGX Spark setup used here: Ubuntu 24.04, Python 3.12,
+These commands target a DGX Spark environment: Ubuntu 24.04, Python 3.12,
 NVIDIA GB10, CUDA 13.0, PyTorch 2.14.0, and torchvision 0.29.0. Install the CUDA
 PyTorch build before compiling MMCV. Project dependencies and optional test/build
 tools are defined in `pyproject.toml`.
@@ -290,9 +265,6 @@ python -m pip install -v ./mmcv --no-build-isolation \
 ```
 
 Rebuild and reinstall MMCV whenever the installed PyTorch or CUDA build changes.
-
-The C++20 setting follows the [PyTorch 2.14 build requirements](https://pytorch.org/blog/pytorch-2-14-release-blog/).
-Compiler prerequisites are described in the [MMCV build guide](https://mmcv.readthedocs.io/en/latest/get_started/build.html).
 
 ### 4. Verify the installation
 
@@ -375,86 +347,157 @@ PY
 
 python -m pytest -q
 ```
+
 ## Train and evaluate
 
-Each phase is run separately and uses its own epoch count, optimizer/scheduler
-run, checkpoints, and `metrics.csv`. Later phases automatically initialize from
-the previous phase's best checkpoint.
+The workflow has two phases. Each has its own optimizer, scheduler, checkpoints, and `metrics.csv`. Phase 2 initializes encoder-side weights from the Phase 1 best checkpoint and starts its decoder fresh.
 
-LLM caption judging is optional for Phase 3 and runs separately from `train.py`. Phase 3 can also train with approved Copy-Paste and oversampled chips; both receive the same online augmentations as real training images. Synthetic data must come from the training split, while validation remains real-only.
+### Phase 1: caption spans and PAN pretraining
+
+After editing the local config, run:
 
 ```bash
-python train.py --config configs/gv2_fair1m.yaml --phase encoder_pretrain
-python train.py --config configs/gv2_fair1m.yaml --phase decoder_handoff
-python train.py --config configs/gv2_fair1m.yaml --phase joint
-python train.py --config configs/gv2_fair1m.yaml --phase localization
+python -u train.py \
+  --config configs/gv2_dota.yaml \
+  --phase encoder_pretrain \
+  --set data.synthetic.root=null \
+  --set data.synthetic.oversample_root=null
 ```
 
-Use `--init-checkpoint` to override the automatic handoff, or `--resume` to
-continue an interrupted run within the same phase. Outputs are separated as:
+The template uses a constant learning rate with no warmup. The decoder is disabled; the backbone, visual encoder, PAN, text projection, and span predictor train together. The CLIP tower remains frozen unless explicitly enabled.
+
+### Phase 2: joint training
+
+```bash
+python -u train.py \
+  --config configs/gv2_dota.yaml \
+  --phase joint \
+  --init-checkpoint outputs/gv2_dota/encoder_pretrain/checkpoint_best.pt \
+  --set scheduler.type=step
+```
+
+With the template's 200 epochs and `step_drop_last_epochs=20`, the step scheduler reduces learning rates once by 0.1 at epoch 181. To keep them constant instead, use `--set scheduler.type=constant`. `cosine` is also supported.
+
+For FAIR1M, the equivalent commands are:
+
+```bash
+python -u train.py \
+  --config configs/gv2_fair1m.yaml \
+  --phase encoder_pretrain \
+  --set data.synthetic.root=null \
+  --set data.synthetic.oversample_root=null
+
+python -u train.py \
+  --config configs/gv2_fair1m.yaml \
+  --phase joint \
+  --init-checkpoint outputs/gv2_fair1m/encoder_pretrain/checkpoint_best.pt \
+  --set scheduler.type=step
+```
+
+Approved Copy-Paste and oversampled training data can be added to Phase 2 through `data.synthetic.root`, `data.synthetic.captions`, and `data.synthetic.oversample_root`. Leave roots null to use real data only. Synthetic donors and recipients must come from the real training groups; validation remains real-only.
+
+Use `--resume` only to continue the same phase with its saved optimizer and scheduler:
+
+```bash
+python -u train.py \
+  --config configs/gv2_dota.yaml \
+  --phase joint \
+  --resume outputs/gv2_dota/joint/checkpoint_last.pt \
+  --set scheduler.type=step
+```
+
+Do not combine `--resume` and `--init-checkpoint`. Keep the resumed run's architecture, split, and data settings unchanged. Outputs are:
 
 ```text
-outputs/gv2_fair1m/encoder_pretrain/
-outputs/gv2_fair1m/decoder_handoff/
-outputs/gv2_fair1m/joint/
-outputs/gv2_fair1m/localization/
+outputs/gv2_dota/encoder_pretrain/
+outputs/gv2_dota/joint/
 ```
 
-Standalone evaluation remains:
+### Evaluation
+
+Evaluate the internal holdout with `--split val`; use `--split test` for the original final-test directory:
 
 ```bash
 python evaluate.py \
-  --config configs/gv2_fair1m.yaml \
-  --checkpoint outputs/gv2_fair1m/localization/checkpoint_best.pt \
+  --config configs/gv2_dota.yaml \
+  --checkpoint outputs/gv2_dota/joint/checkpoint_best.pt \
   --split test
 ```
 
-The detector forward path requires only images and captions. No dataset class
-list or ground-truth phrase spans are supplied to the detector.
+Use the same architecture and query count as the checkpoint. The evaluator reports class-agnostic COCO HBB metrics: category identities are collapsed for evaluation, although training and detection scores use phrase similarity. Standard COCO AP retains its 100-detection cap. The separate `detection_recall@Q` uses the configured query count.
 
-`postprocess_open_vocabulary()` returns each active decoder prediction with:
+### Single-image inference
 
-- absolute `xyxy` box coordinates;
-- objectness;
-- grounding confidence;
-- decoder grounding score;
-- no-object probability;
-- the highest-scoring caption token and character offset;
-- scores for all valid caption tokens.
+This uses the checkpoint's configuration and requires only a 704 × 704 image and its caption. Replace the image path and caption:
 
-`top_token_text` represents the highest-scoring individual token substring and
-should not be interpreted as an automatically reconstructed multi-token phrase.
-COCO scoring sums probabilities over each known class phrase; vocabulary-free postprocessing uses the highest-scoring caption token instead. Neither multiplies final scores by encoder objectness.
+```bash
+python - outputs/gv2_dota/joint/checkpoint_best.pt /path/to/chip.png \
+  "A ship is docked beside the harbor." <<'PY'
+import json
+import sys
+
+import torch
+from PIL import Image
+
+from src.build import build_model
+from src.data.collate import nested_tensor_from_list
+from src.data.transforms import GroundingTransforms
+from src.postprocess import postprocess_detections
+
+checkpoint_path, image_path, caption = sys.argv[1:]
+checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+config = checkpoint["config"]
+config["model"]["backbone"]["pretrained"] = False
+device = torch.device(config["training"]["device"])
+model = build_model(config).to(device).eval()
+model.load_checkpoint_weights(checkpoint)
+
+size = int(config["data"]["image_size"])
+with Image.open(image_path) as image:
+    tensor, _ = GroundingTransforms(image_size=size, train=False)(
+        image, torch.empty((0, 4))
+    )
+
+with torch.inference_mode():
+    outputs = model(nested_tensor_from_list([tensor]).to(device), [caption])
+    detections = postprocess_detections(
+        outputs, image_size=size, score_threshold=0.25
+    )[0]
+
+offsets = outputs["text_offsets"][0]
+for detection in detections:
+    start, end = outputs["candidate_spans"][0][detection["phrase_index"]].tolist()
+    char_start = int(offsets[start, 0])
+    char_end = int(offsets[end - 1, 1])
+    detection["phrase"] = caption[char_start:char_end]
+
+print(json.dumps(detections, indent=2))
+PY
+```
+
+Each detection contains a query index, absolute `box_xyxy`, score, candidate-phrase index, and reconstructed phrase. The threshold filters displayed detections only. No candidate phrases means no phrase-scored detections; inference does not substitute the full caption.
 
 ## Phase metrics
 
-Each phase prints the training loss, internal-holdout validation loss, and only the metrics most
-useful for that phase.
+Metrics describe behavior without supplying dataset classes to the model.
 
-**Phase 1 — encoder pretraining** trains encoder-side grounding, objectness, and coarse boxes with the decoder disabled. It reports:
+**Phase 1 — caption spans and PAN pretraining** reports:
 
-- `encoder_span_mass`: probability placed on the correct caption span;
-- `encoder_coarse_iou`: mean IoU of dense encoder boxes matched to ground-truth objects;
-- `seed_grounded_recall@100/200/300/500`: fraction of GT objects covered by the top-K ranked encoder candidates with correct phrase grounding and IoU ≥ 0.5.
+- `span_precision`, `span_recall`, and `span_f1`: exact predicted-span agreement with annotated spans;
+- `span_exact_accuracy`: fraction of captions with the complete predicted span set correct;
+- `candidate_span_recall`: fraction of annotated spans retained in the candidate set;
+- `pan_region_text_accuracy`: correct region-to-phrase association;
+- `val_encoder_span`, `val_pan_region_text`, and total `val_loss`.
 
-`Coarse` means an encoder box before decoder refinement. Selected coarse boxes
-initialize dynamic decoder queries; the dense encoder average is not the selected-seed average.
+**Phase 2 — joint training** retains those metrics and adds:
 
-**Phase 2 — decoder handoff** keeps encoder-side modules frozen and trains the decoder to refine the selected encoder seeds. It reports:
+- `decoder_box_iou`: mean IoU of matched decoder boxes;
+- `decoder_box_recall`: fraction of ground-truth objects covered by a decoder box at the configured IoU threshold;
+- `decoder_phrase_accuracy`: correct candidate-phrase predictions for matched objects with an available phrase target;
+- class-agnostic COCO `AP`, `AP50`, `AP75`, `APS`, `APM`, and `APL`;
+- `detection_recall@Q`: score-ranked, one-to-one, class-agnostic recall at the configured query count and IoU threshold.
 
-- `decoder_box_iou`: mean IoU of matched final decoder boxes;
-- `decoder_box_iou_gain`: mean IoU improvement from each matched prediction's own selected encoder seed to its final box;
-- `decoder_span_mass_gain`: mean correct-span probability change from each matched prediction's own selected encoder seed to its final prediction;
-- `decoder_grounded_recall`: fraction of GT objects covered by any active decoder query with correct phrase grounding and IoU ≥ 0.5 (not confidence-ranked or one-to-one).
-
-**Phase 3 — joint training** retains encoder/decoder safeguards and reports COCO
-HBB `AP`, `AP50`, `AP75`, `APS`, `APM`, and `APL` every epoch, plus score-ranked, class-aware, one-to-one final detection Recall@100/300/500 (IoU ≥ 0.5). COCO AP still uses up to 100 detections per image.
-
-**Phase 4 — localization fine-tuning** emphasizes final localization and COCO
-HBB metrics while retaining minimal grounding safeguards.
-
-The best checkpoint uses grounded seed Recall@500 in Phase 1, final grounded
-decoder recall in Phase 2, COCO AP in Phase 3, and COCO AP75 in Phase 4.
+The best checkpoint minimizes total validation loss in Phase 1 and maximizes class-agnostic COCO AP in Phase 2. The last checkpoint is saved separately for resuming.
 
 ## Tests
 
@@ -462,4 +505,8 @@ decoder recall in Phase 2, COCO AP in Phase 3, and COCO AP75 in Phase 4.
 python -m pytest -q
 ```
 
-The test suite includes CPU-friendly model smoke tests that replace the pretrained backbone, CLIP path, and deformable-attention implementation with test doubles. These tests validate model interfaces and training logic but do not by themselves validate the real MMCV CUDA path.
+Behavioral tests use small synthetic tensors and temporary data, not a particular dataset. They check loss values and gradients, span/ground-truth alignment, phrase-guided PAN behavior, rotary attention geometry and masking, iterative box refinement, phase handoff, and end-to-end forward/backward behavior.
+
+CPU model tests replace only pretrained loading and MMCV value aggregation with offline fixtures; the production span, PAN, encoder, attention, decoder, and loss logic still runs. Separate tests use the real MMCV backend and CUDA when installed and available. Missing compiled/CUDA prerequisites and optional uncached CLIP tokenizers are reported as skips, not GPU validation. The installation check above remains the explicit CUDA smoke test.
+
+

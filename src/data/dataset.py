@@ -176,7 +176,7 @@ class GroundingChipDataset(Dataset):
             strict=self.strict_caption_phrases,
         )
 
-        image_tensor, boxes_abs = self.transforms(image, boxes_abs)
+        image_tensor, boxes_abs = self.transforms(image, boxes_abs, epoch=self.epoch)
         boxes = xyxy_to_cxcywh(boxes_abs) / float(self.image_size)
         labels = torch.tensor([self.class_to_id[name] for name in class_names], dtype=torch.int64)
 

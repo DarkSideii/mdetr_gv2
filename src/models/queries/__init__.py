@@ -1,3 +1,3 @@
-from .dynamic_queries import DynamicQueryBatch, DynamicQuerySelector
+from .learned_queries import LearnedQueryBatch, LearnedQueryInitializer
 
-__all__ = ["DynamicQueryBatch", "DynamicQuerySelector"]
+__all__ = ["LearnedQueryBatch", "LearnedQueryInitializer"]

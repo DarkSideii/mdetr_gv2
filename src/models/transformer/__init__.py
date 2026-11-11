@@ -1,4 +1,4 @@
-from .decoder import DeformableDecoder
-from .encoder import DeformableMultimodalEncoder
+from .encoder import DeformableVisualEncoder
+from .point_decoder import LearnedPointDecoder
 
-__all__ = ["DeformableMultimodalEncoder", "DeformableDecoder"]
+__all__ = ["DeformableVisualEncoder", "LearnedPointDecoder"]

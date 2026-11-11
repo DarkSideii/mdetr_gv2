@@ -1,6 +1,4 @@
-"""Condition attention queries on reference coordinates and box sizes. Support reference RoPE and
-the additive sine-position alternative.
-"""
+"""Position attention queries using 2D reference coordinates."""
 from __future__ import annotations
 
 import math
@@ -37,28 +35,16 @@ class SineReferenceEmbedding(nn.Module):
 
 
 class ReferencePositionAdapter(nn.Module):
-    """Prepare query content before deformable attention.
-
-    In ``reference_rope`` mode, Q/K rotary transforms are applied inside the
-    key-aware deformable operator where both query and sampled-key coordinates
-    are available. This adapter only adds box-size conditioning for 4D decoder
-    references. ``sine_2d`` retains the conventional additive encoding.
-    """
+    """Add sine positions, or defer RoPE to the deformable attention operator."""
 
     def __init__(
         self,
         d_model: int,
         *,
         mode: str = "reference_rope",
-        rope_base: float = 100.0,
-        rope_scale: float = 88.0,
     ) -> None:
         super().__init__()
         self.mode = mode
-        # Stored here for configuration introspection; the actual RoPE module is
-        # constructed by the attention operator.
-        self.rope_base = float(rope_base)
-        self.rope_scale = float(rope_scale)
         if mode == "reference_rope":
             self.sine = None
         elif mode == "sine_2d":
@@ -66,21 +52,9 @@ class ReferencePositionAdapter(nn.Module):
         else:
             raise ValueError(f"Unknown position mode: {mode}")
 
-        self.size_projection = nn.Sequential(
-            nn.Linear(2, d_model),
-            nn.ReLU(inplace=True),
-            nn.Linear(d_model, d_model),
-        )
-        nn.init.zeros_(self.size_projection[-1].weight)
-        nn.init.zeros_(self.size_projection[-1].bias)
-
     def forward(self, content: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
-        if reference.shape[-1] not in {2, 4}:
-            raise ValueError("Reference coordinates must be xy or cxcywh.")
-        xy = reference[..., :2].clamp(0.0, 1.0)
-        positioned = content if self.mode == "reference_rope" else content + self.sine(xy)
-        if reference.shape[-1] == 4:
-            positioned = positioned + self.size_projection(
-                reference[..., 2:].clamp(0.0, 1.0)
-            )
-        return positioned
+        if reference.shape[-1] != 2:
+            raise ValueError("Reference coordinates must be xy.")
+        if self.mode == "reference_rope":
+            return content
+        return content + self.sine(reference.clamp(0.0, 1.0))

@@ -16,7 +16,7 @@ from ..config import get
 def _no_weight_decay(name: str, parameter: nn.Parameter) -> bool:
     lowered = name.casefold()
     return (
-        parameter.ndim == 1
+        parameter.ndim < 2
         or lowered.endswith(".bias")
         or "norm" in lowered
         or "level_embed" in lowered
@@ -37,13 +37,13 @@ def _parameter_component(name: str) -> str:
         return "text_encoder"
     if lowered.startswith("text.projection") or lowered.startswith("text.norm"):
         return "text_projection"
-    if lowered.startswith("proposal_head."):
-        return "encoder_heads"
     if lowered.startswith("decoder."):
         return "decoder"
     if lowered.startswith("encoder."):
         return "encoder"
-    if lowered.startswith("fusion."):
+    if lowered.startswith("span_predictor."):
+        return "span"
+    if lowered.startswith("pan_neck.") or lowered == "region_text_logit_scale":
         return "neck"
     return "main"
 
@@ -58,7 +58,7 @@ def _lr_for_parameter(name: str, config: dict[str, Any]) -> float:
         return float(get(config, "optimizer.lr_text_encoder", 1e-6))
     if lowered.startswith("text.projection") or lowered.startswith("text.norm"):
         return float(get(config, "optimizer.lr_text_projection", 5e-5))
-    if lowered.startswith("proposal_head.") or "box_heads" in lowered:
+    if "box_heads" in lowered or "phrase_heads" in lowered or lowered.startswith("span_predictor."):
         return float(get(config, "optimizer.lr_heads", 2e-4))
     return float(get(config, "optimizer.lr_main", 1e-4))
 
@@ -172,6 +172,27 @@ class WarmupCosinePhaseScheduler:
         self.warmup_steps = int(state.get("warmup_steps", self.warmup_steps))
         self.min_lr_ratio = float(state.get("min_lr_ratio", self.min_lr_ratio))
         self.step_count = int(state.get("step_count", 0))
+        self.refresh()
+
+
+class ConstantPhaseScheduler(WarmupCosinePhaseScheduler):
+    """Keep the learning rate constant after optional warmup."""
+
+    def __init__(self, optimizer: torch.optim.Optimizer, *, total_steps: int, warmup_steps: int) -> None:
+        super().__init__(optimizer, total_steps=total_steps, warmup_steps=warmup_steps, min_lr_ratio=1.0)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"type": "constant", "total_steps": self.total_steps,
+                "warmup_steps": self.warmup_steps, "step_count": self.step_count}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if state.get("type") != "constant":
+            raise ValueError("Cannot load a non-constant state into the constant scheduler.")
+        total, warmup, count = state["total_steps"], state["warmup_steps"], state["step_count"]
+        if (any(type(value) is not int for value in (total, warmup, count))
+                or total <= 0 or warmup < 0 or count < 0):
+            raise ValueError("Invalid constant scheduler state.")
+        self.total_steps, self.warmup_steps, self.step_count = total, warmup, count
         self.refresh()
 
 
@@ -289,8 +310,10 @@ def build_scheduler(
             warmup_steps=warmup_steps,
             min_lr_ratio=min_lr_ratio,
         )
+    if scheduler_type == "constant":
+        return ConstantPhaseScheduler(optimizer, total_steps=total_steps, warmup_steps=warmup_steps)
     if scheduler_type != "step":
-        raise ValueError("scheduler.type must be 'cosine' or 'step'.")
+        raise ValueError("scheduler.type must be 'constant', 'cosine' or 'step'.")
     if (
         isinstance(steps_per_epoch, bool) or not isinstance(steps_per_epoch, int)
         or steps_per_epoch <= 0

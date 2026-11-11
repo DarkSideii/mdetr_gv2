@@ -8,7 +8,7 @@ from typing import Any
 
 from torch.utils.data import DataLoader
 
-from .config import ConfigError, get
+from .config import get
 from .data.collate import collate_grounding_batch
 from .data.dataset import GroundingChipDataset
 from .data.holdout import assert_test_disjoint, check_checkpoint_split, partition_training_records
@@ -27,6 +27,9 @@ def _make_transforms(config: dict[str, Any], train: bool) -> GroundingTransforms
         color_jitter=float(augmentation.get("color_jitter", 0.0)),
         blur=float(augmentation.get("blur", 0.0)),
         noise_std=float(augmentation.get("noise_std", 0.0)),
+        zoom_crop_probability=float(augmentation.get("zoom_crop_probability", 0.0)),
+        zoom_crop_sizes=tuple(augmentation.get("zoom_crop_sizes", ())),
+        zoom_anneal_epochs=int(augmentation.get("zoom_anneal_epochs", 0)),
     )
 
 
@@ -54,8 +57,10 @@ def _raw_dataset(config: dict[str, Any], *, test: bool = False) -> GroundingChip
 
 def _training_datasets(config: dict[str, Any]) -> tuple[GroundingChipDataset, GroundingChipDataset]:
     full = _raw_dataset(config)
-    manifest_path = Path(get(config, "training.output_dir", "outputs/run")).expanduser().resolve()
-    manifest_path = manifest_path / "train_val_split.json"
+    manifest_path = get(config, "data.holdout.manifest_path")
+    if manifest_path is None:
+        manifest_path = Path(get(config, "training.output_dir", "outputs/run")) / "train_val_split.json"
+    manifest_path = Path(manifest_path).expanduser().resolve()
     print("Preparing proportional source-grouped holdout from real train/ only...", flush=True)
     train_indices, val_indices, metadata = partition_training_records(
         full.records, root=full.root, dataset_type=full.ontology.name, manifest_path=manifest_path,
@@ -128,6 +133,7 @@ def build_evaluation_loader(
 
 def build_model(config: dict[str, Any]) -> MDETRGv2:
     return MDETRGv2(
+        num_queries=get(config, "model.num_queries", 100),
         backbone_name=str(get(config, "model.backbone.name", "cspdarknet53")),
         backbone_pretrained=bool(get(config, "model.backbone.pretrained", True)),
         clip_model_name=str(get(config, "model.text.model_name", "openai/clip-vit-base-patch32")),
@@ -145,35 +151,30 @@ def build_model(config: dict[str, Any]) -> MDETRGv2:
         position_mode=str(get(config, "model.position.mode", "reference_rope")),
         rope_base=float(get(config, "model.position.rope_base", 100.0)),
         rope_scale=float(get(config, "model.position.rope_scale", 88.0)),
-        max_queries=int(get(config, "model.dynamic_queries.max_queries", 500)),
-        min_queries=int(get(config, "model.dynamic_queries.min_queries", 50)),
-        query_threshold=float(get(config, "model.dynamic_queries.score_threshold", 0.05)),
-        per_token_seed=int(get(config, "model.dynamic_queries.per_token_seed", 1)),
+        max_candidate_spans=get(config, "model.text.max_candidate_spans", 8),
+        min_span_confidence=float(get(config, "model.text.min_span_confidence", 0.25)),
     )
 
 
 def build_criterion(config: dict[str, Any]) -> SetCriterion:
-    if get(config, "loss.weights.encoder_intermediate_token_total") is not None:
-        raise ConfigError("Use loss.weights.encoder_intermediate_token, a per-layer weight.")
     image_size = int(get(config, "data.image_size", 704))
     gamma, kappa = float(get(config, "loss.gsiou.gamma", -3.0)), float(get(config, "loss.gsiou.kappa", 16.0))
+    focal_alpha = float(get(config, "loss.focal.alpha", 0.25))
+    focal_gamma = float(get(config, "loss.focal.gamma", 2.0))
     matcher = HungarianMatcher(
-        image_size=image_size, token_cost=float(get(config, "loss.matcher.token", 1.0)),
+        image_size=image_size, phrase_cost=float(get(config, "loss.matcher.phrase", 1.0)),
         l1_cost=float(get(config, "loss.matcher.l1", 5.0)),
         gsiou_cost=float(get(config, "loss.matcher.gsiou", 2.0)), gsiou_gamma=gamma, gsiou_kappa=kappa,
+        focal_alpha=focal_alpha, focal_gamma=focal_gamma,
     )
     return SetCriterion(
         matcher, image_size=image_size,
-        encoder_token_weight=float(get(config, "loss.weights.encoder_token", 2.0)),
-        encoder_intermediate_token_weight=float(get(config, "loss.weights.encoder_intermediate_token", 0.5)),
-        encoder_objectness_weight=float(get(config, "loss.weights.encoder_objectness", 2.0)),
-        encoder_l1_weight=float(get(config, "loss.weights.encoder_l1", 2.5)),
-        encoder_gsiou_weight=float(get(config, "loss.weights.encoder_gsiou", 1.0)),
-        decoder_token_weight=float(get(config, "loss.weights.decoder_token", 1.0)),
+        encoder_span_weight=float(get(config, "loss.weights.encoder_span", 1.0)),
+        pan_region_text_weight=float(get(config, "loss.weights.pan_region_text", 1.0)),
+        decoder_phrase_weight=float(get(config, "loss.weights.decoder_phrase", 1.0)),
         decoder_l1_weight=float(get(config, "loss.weights.decoder_l1", 5.0)),
         decoder_gsiou_weight=float(get(config, "loss.weights.decoder_gsiou", 2.0)),
         decoder_auxiliary_weight=float(get(config, "loss.weights.decoder_auxiliary", 1.0)),
-        no_object_weight=float(get(config, "loss.no_object_weight", 0.1)),
-        token_negative_ratio=float(get(config, "loss.encoder_token_negative_ratio", 3.0)),
+        focal_alpha=focal_alpha, focal_gamma=focal_gamma,
         gsiou_gamma=gamma, gsiou_kappa=kappa,
     )

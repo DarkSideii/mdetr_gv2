@@ -8,7 +8,6 @@ import torch
 
 from src.build import build_evaluation_loader, build_model
 from src.config import get, load_config
-from src.data.ontologies import get_ontology
 from src.data.holdout import check_checkpoint_split
 from src.engine import evaluate
 
@@ -16,6 +15,7 @@ from src.engine import evaluate
 def _append_architecture_overrides(args: argparse.Namespace) -> list[str]:
     overrides = list(args.set)
     mapping = {
+        "num_queries": "model.num_queries",
         "encoder_layers": "model.encoder.layers",
         "decoder_layers": "model.decoder.layers",
         "encoder_points": "model.encoder.num_points",
@@ -30,7 +30,7 @@ def _append_architecture_overrides(args: argparse.Namespace) -> list[str]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Evaluate MDETR-Gv2 with COCO HBB metrics.")
+    parser = argparse.ArgumentParser(description="Evaluate MDETR-Gv2 with class-agnostic COCO HBB metrics.")
     parser.add_argument("--config", required=True)
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument(
@@ -39,6 +39,7 @@ def main() -> int:
     )
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
 
+    parser.add_argument("--num-queries", type=int, default=None)
     parser.add_argument("--encoder-layers", type=int, default=None)
     parser.add_argument("--decoder-layers", type=int, default=None)
     parser.add_argument("--encoder-points", type=int, default=None)
@@ -52,23 +53,23 @@ def main() -> int:
     args = parser.parse_args()
     config = load_config(args.config, _append_architecture_overrides(args))
     device = torch.device(get(config, "training.device", "cuda"))
-    checkpoint = torch.load(args.checkpoint, map_location="cpu")
+    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     training_split = checkpoint.get("data_split")
     check_checkpoint_split(checkpoint, training_split or {})
     evaluation_loader = build_evaluation_loader(
         config, split=args.split, training_split=training_split,
     )
     model = build_model(config).to(device)
-    model.load_state_dict(checkpoint["model"], strict=True)
-    ontology = get_ontology(get(config, "data.dataset_type"))
+    model.load_checkpoint_weights(checkpoint)
     metrics = evaluate(
         model=model,
         loader=evaluation_loader,
         device=device,
         image_size=int(get(config, "data.image_size", 704)),
-        ontology_classes=ontology.classes,
         precision=str(get(config, "training.precision", "bf16")),
+        iou_threshold=float(get(config, "training.metrics.iou_threshold", 0.5)),
     )
+    print("COCO HBB (class-agnostic)")
     print(json.dumps(metrics, indent=2, sort_keys=True))
     return 0
 

@@ -6,26 +6,32 @@ from __future__ import annotations
 
 import argparse
 import csv
-import json
 import math
 import shutil
+import sys
 from collections import Counter, defaultdict
 from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 from .synthetic_common import (
-    VERSION, Box, add_input_args, add_rare_args, boxes_of, checked_item,
+    Box, add_input_args, add_rare_args, boxes_of, checked_item,
     count_classes, create_output, digest, font, get_classes, json_digest,
-    load_inventory, normalized_label, parent_of, pixel_digest, rare_labels,
-    read_boxes, safe_path, validate_boxes, write_boxes, write_json,
+    load_candidates, load_inventory, normalized_label, parent_of, pixel_digest, rare_labels,
+    read_boxes, safe_path, save_candidate, validate_boxes, write_boxes,
 )
 
 GENERATOR_VERSION = "multi_hbb_copy_paste_v2"
+TIGHT_MIN_SIDE = 10.0
+POISSON_MIN_SIDE = 24.0
+POISSON_STRENGTH = 0.5
+COLOR_SHIFT_CAP = 12.0
+FEATHER_PIXELS = 2.0
 
 
 def raster_box(box: Box) -> tuple[int, int, int, int]:
@@ -105,6 +111,55 @@ def safe_placement(size: tuple[int, int], rect, boxes: list[Box],
                 or any(intersects(rect, old, gap) for old in previous_crops))
 
 
+def _color_offset(donor: np.ndarray, background: np.ndarray, box: Box) -> np.ndarray:
+    height, width = donor.shape[:2]
+    left, top, right, bottom = raster_box(box)
+    left, top = max(0, left - 7), max(0, top - 7)
+    right, bottom = min(width, right + 7), min(height, bottom + 7)
+    yy, xx = np.ogrid[top:bottom, left:right]
+    dx = np.maximum(np.maximum(box.x0 - xx, xx - box.x1), 0)
+    dy = np.maximum(np.maximum(box.y0 - yy, yy - box.y1), 0)
+    outside = ((xx < box.x0) | (xx > box.x1)
+               | (yy < box.y0) | (yy > box.y1))
+    ring = outside & (np.maximum(dx, dy) <= 7)
+    delta = (donor[top:bottom, left:right].astype(np.int16)
+             - background[top:bottom, left:right].astype(np.int16))
+    changed = ring & (np.max(np.abs(delta), axis=2) >= 5)
+    if changed.sum() < 16:
+        return np.zeros(3, dtype=np.float32)
+    return np.clip(np.median(delta[changed], axis=0),
+                   -COLOR_SHIFT_CAP, COLOR_SHIFT_CAP).astype(np.float32)
+
+
+def _poisson_patch(background: np.ndarray, donor_patch: np.ndarray,
+                   alpha: np.ndarray, left: int, top: int) -> np.ndarray:
+    height, width = background.shape[:2]
+    patch_h, patch_w = donor_patch.shape[:2]
+    x0, y0 = max(0, left - 8), max(0, top - 8)
+    x1, y1 = min(width, left + patch_w + 8), min(height, top + patch_h + 8)
+    target = np.ascontiguousarray(background[y0:y1, x0:x1])
+    source = target.copy()
+    px, py = left - x0, top - y0
+    source[py:py+patch_h, px:px+patch_w] = donor_patch
+    mask = np.zeros(target.shape[:2], dtype=np.uint8)
+    core = np.where(alpha > 0, 255, 0).astype(np.uint8)
+    core[[0, -1], :] = 0
+    core[:, [0, -1]] = 0
+    mask[py:py+patch_h, px:px+patch_w] = core
+    if cv2.countNonZero(mask) < 16:
+        raise ValueError("Poisson mask has insufficient support")
+    x, y, w, h = cv2.boundingRect(mask)
+    center = (x + w // 2, y + h // 2)
+    blended = cv2.seamlessClone(
+        cv2.cvtColor(source, cv2.COLOR_RGB2BGR),
+        cv2.cvtColor(target, cv2.COLOR_RGB2BGR),
+        mask, center, cv2.NORMAL_CLONE,
+    )
+    return cv2.cvtColor(blended, cv2.COLOR_BGR2RGB)[
+        py:py+patch_h, px:px+patch_w
+    ].astype(np.float32)
+
+
 def paste_crop(recipient: Image.Image, existing: list[Box], crop: Image.Image, local: Box,
                x: int, y: int, *, previous_crops: list | None = None, gap: int = 2,
                edge_margin: int = 5) -> tuple[Image.Image, list[Box]]:
@@ -112,19 +167,50 @@ def paste_crop(recipient: Image.Image, existing: list[Box], crop: Image.Image, l
     if not safe_placement(recipient.size, rect, existing, previous_crops or [], gap, edge_margin):
         raise ValueError("out-of-bounds or overlapping crop placement")
     validate_boxes([local], crop.size)
-    yy, xx = np.mgrid[:crop.height, :crop.width]
-    distance = np.minimum.reduce([xx, yy, crop.width-1-xx, crop.height-1-yy]).astype(float)
-    margin = min(local.x0, local.y0, crop.width-1-local.x1, crop.height-1-local.y1)
-    feather = max(1., min(4., margin*.5))
-    alpha = np.clip(distance/feather, 0, 1)
-    left, top, right, bottom = raster_box(local)
-    alpha[top:bottom, left:right] = 1.0  # Never make the donor object transparent.
-    result = recipient.copy()
-    result.paste(crop, (x, y), Image.fromarray((alpha*255).astype(np.uint8)))
+    short_side = min(local.x1-local.x0, local.y1-local.y0)
+    if short_side < TIGHT_MIN_SIDE:
+        yy, xx = np.mgrid[:crop.height, :crop.width]
+        distance = np.minimum.reduce([xx, yy, crop.width-1-xx, crop.height-1-yy]).astype(float)
+        margin = min(local.x0, local.y0, crop.width-1-local.x1, crop.height-1-local.y1)
+        feather = max(1., min(4., margin*.5))
+        alpha = np.clip(distance/feather, 0, 1)
+        left, top, right, bottom = raster_box(local)
+        alpha[top:bottom, left:right] = 1.0
+        result = recipient.copy()
+        result.paste(crop, (x, y), Image.fromarray((alpha*255).astype(np.uint8)))
+    else:
+        background = np.asarray(recipient.convert("RGB"), dtype=np.uint8).copy()
+        donor = np.asarray(crop.convert("RGB"), dtype=np.uint8)
+        left, top, right, bottom = raster_box(local)
+        local_background = background[y:y+crop.height, x:x+crop.width]
+        shift = _color_offset(donor, local_background, local)
+        pixels = np.clip(donor[top:bottom, left:right].astype(np.float32) - shift, 0, 255)
+
+        yy, xx = np.ogrid[top:bottom, left:right]
+        distance = np.minimum.reduce(np.broadcast_arrays(
+            xx-local.x0, local.x1-xx, yy-local.y0, local.y1-yy,
+        ))
+        width = min(FEATHER_PIXELS, max(0.75, short_side/6))
+        alpha = np.clip((distance + 0.5)/width, 0, 1).astype(np.float32)
+        alpha *= ((xx >= local.x0) & (xx <= local.x1)
+                  & (yy >= local.y0) & (yy <= local.y1))
+
+        dest_left, dest_top = x+left, y+top
+        original = background[dest_top:y+bottom, dest_left:x+right].astype(np.float32)
+        blended = pixels*alpha[..., None] + original*(1-alpha[..., None])
+        if short_side >= POISSON_MIN_SIDE:
+            poisson = _poisson_patch(
+                background, np.clip(np.rint(pixels), 0, 255).astype(np.uint8),
+                alpha, dest_left, dest_top,
+            )
+            blended = (1-POISSON_STRENGTH)*blended + POISSON_STRENGTH*poisson
+        background[dest_top:y+bottom, dest_left:x+right] = np.clip(
+            np.rint(blended), 0, 255).astype(np.uint8)
+        result = Image.fromarray(background)
+
     added = replace(local, x0=local.x0+x, y0=local.y0+y, x1=local.x1+x, y1=local.y1+y)
     validate_boxes([added], result.size)
     return result, [*existing, added]
-
 
 def load_regions(path: Path | None) -> dict[str, list[dict]]:
     result: dict[str, list[dict]] = defaultdict(list)
@@ -284,21 +370,31 @@ def validate_copy_paste_item(item: dict, boxes: list[Box],
         patches.append(rect)
 
 
-def _save_candidate(out: Path, image: Image.Image, boxes: list[Box], item: dict, classes: list[str]) -> dict:
-    """Save clean pixels + labels only; do not create individual review JPEGs."""
-    item = {**item, "width": image.width, "height": image.height}
+def _save_candidate(
+    out: Path, image: Image.Image, boxes: list[Box], item: dict,
+    classes: list[str], source: dict,
+) -> dict:
+    item = {**item, "width": image.width, "height": image.height,
+            "compositor": {"mode": "tight_rgb_feather_poisson",
+                           "tight_min_side": TIGHT_MIN_SIDE,
+                           "poisson_min_side": POISSON_MIN_SIDE,
+                           "poisson_strength": POISSON_STRENGTH,
+                           "color_shift_cap": COLOR_SHIFT_CAP,
+                           "feather_pixels": FEATHER_PIXELS}}
     validate_copy_paste_item(item, boxes)
-    ip = out / "images" / f"{item['id']}.png"
-    ap = out / "annotations" / f"{item['id']}.txt"
-    ip.parent.mkdir(parents=True, exist_ok=True)
-    image.convert("RGB").save(ip)
-    write_boxes(ap, boxes, image.size, "hbb8")
-    if not _same_boxes(boxes, read_boxes(ap, classes, image.size, "hbb8")):
+    image_path = out / "images" / f"{item['id']}.png"
+    annotation_path = out / "annotations" / f"{item['id']}.txt"
+    image_path.parent.mkdir(parents=True, exist_ok=True)
+    write_boxes(annotation_path, boxes, image.size, "hbb8")
+    if not _same_boxes(boxes, read_boxes(annotation_path, classes, image.size, "hbb8")):
         raise ValueError("Annotation round-trip failed")
-    return {**item, "image": ip.relative_to(out).as_posix(), "annotation": ap.relative_to(out).as_posix(),
-            "image_sha256": digest(ip), "pixels_sha256": pixel_digest(image),
-            "annotation_sha256": digest(ap), "classes_present": sorted({b.label for b in boxes})}
-
+    record = {**item, "image": image_path.relative_to(out).as_posix(),
+              "annotation": annotation_path.relative_to(out).as_posix(),
+              "pixels_sha256": pixel_digest(image),
+              "annotation_sha256": digest(annotation_path),
+              "classes_present": sorted({b.label for b in boxes})}
+    save_candidate(image_path, image, record, source)
+    return {**record, "image_sha256": digest(image_path)}
 
 def write_review_csv(out: Path, items: list[dict]) -> None:
     with (out / "review.csv").open("w", newline="", encoding="utf-8") as f:
@@ -374,7 +470,7 @@ def _validate_args(args: argparse.Namespace) -> None:
 def generate(args: argparse.Namespace) -> None:
     _validate_args(args)
     classes = get_classes(args)
-    records, source = load_inventory(args.root, args.manifest, classes, args.format)
+    records, source = load_inventory(args.root, args.split, classes, args.format)
     rare = rare_labels(args, count_classes(records, classes), classes)
     if not rare:
         raise ValueError("No present classes meet the threshold; inspect the audit or use --rare-classes")
@@ -410,18 +506,18 @@ def generate(args: argparse.Namespace) -> None:
     print("Eligible donor instances:", dict(Counter(d[3].label for d in bank)), flush=True)
     regions = load_regions(args.placement_regions)
     options = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()
-               if k not in {"func", "out", "root", "manifest", "classes_file"}}
+               if k not in {"func", "out", "root", "split", "classes_file"}}
     if args.placement_regions:
         options["placement_regions_sha256"] = digest(args.placement_regions)
     options["generator_version"] = GENERATOR_VERSION
-    prefix = "cp2_" + json_digest([source["manifest_sha256"], source["classes"], options])[:10]
+    prefix = "cp2_" + json_digest([source["input_sha256"], source["classes"], options])[:10]
     out = create_output(args.out, [args.root])
     used_pairs: set[tuple[str, str]] = set()
     donor_uses, instance_uses, recipient_uses, group_uses = Counter(), Counter(), Counter(), Counter()
     added_classes: Counter = Counter()
     seen_pixels = {r["pixels_sha256"] for r in records} | set(source["nontraining_pixels"])
     items: list[dict] = []
-    attempts, interrupted = 0, False
+    attempts = 0
     try:
         for attempts in range(1, args.max_attempts+1):
             if len(items) >= args.count:
@@ -523,7 +619,7 @@ def generate(args: argparse.Namespace) -> None:
                 "requested_objects": desired,
                 "geometry": {"gap": args.gap, "edge_margin": args.edge_margin},
             }
-            item = _save_candidate(out, image, boxes, item, classes)
+            item = _save_candidate(out, image, boxes, item, classes, source)
             validate_copy_paste_item(item, boxes, [all_boxes[ri], *[all_boxes[i] for i, _, _ in selected]])
             items.append(item)
             seen_pixels.add(pixels)
@@ -539,52 +635,33 @@ def generate(args: argparse.Namespace) -> None:
             if len(items) == 1 or len(items) % 25 == 0:
                 print(f"Saved {len(items)}/{args.count} composites; {sum(instance_uses.values())} added objects", flush=True)
     except KeyboardInterrupt:
-        interrupted = True
         print("Interrupted: retaining completed candidates and their review files.", flush=True)
-    report = {
-        "requested": args.count, "created": len(items), "attempts": attempts, "interrupted": interrupted,
-        "rare_classes": sorted(rare), "eligible_donor_instances": dict(Counter(d[3].label for d in bank)),
-        "rejections": dict(rejected), "options": options,
-        "objects_per_composite": dict(Counter(str(len(r["pastes"])) for r in items)),
-        "added_instance_counts": dict(added_classes),
-        "parent_draws": len(items)+sum(instance_uses.values()),
-        "unique_parent_images": len(set(donor_uses) | set(recipient_uses)),
-        "unique_donor_instances": len(instance_uses),
-        "unique_source_groups": len(group_uses),
-        "maximum_instance_reuse": max(instance_uses.values(), default=0),
-    }
-    write_json(out / "manifest.json", {"schema": VERSION, "status": "candidates", "annotation_format": "hbb8",
-                                       "generator_version": GENERATOR_VERSION, "source": source,
-                                       "records": items, "report": report})
     write_review_csv(out, items)
     build_contact_sheets(out, items, classes, args.sheet_size)
     print(f"Saved {len(items)} composites to {out}.\nReview: {out/'review'}\nDecisions: {out/'review.csv'}")
-    print("Added instances:", report["added_instance_counts"])
-    print("Objects/composite:", report["objects_per_composite"])
+    print("Added instances:", dict(added_classes))
+    print("Objects/composite:", dict(Counter(str(len(r["pastes"])) for r in items)))
     if len(items) < args.count:
         print(f"Shortfall: {len(items)}/{args.count}; safety constraints were NOT relaxed.")
 
 
 def approve(args: argparse.Namespace) -> None:
-    """Combine accepted legacy/new Copy-Paste and oversampled files, unchanged."""
-    source, selected, evidence, protected = None, [], [], []
+    source, selected, protected = None, [], []
     seen_ids, seen_pixels = set(), set()
     for directory in args.candidates:
         directory = directory.expanduser().resolve()
-        manifest = json.loads((directory/"manifest.json").read_text(encoding="utf-8"))
-        if manifest.get("schema") != VERSION or manifest.get("status") != "candidates":
-            raise ValueError(f"Not a candidate dataset: {directory}")
+        records, candidate_source = load_candidates(directory)
         if source is None:
-            source = manifest["source"]
-        elif source != manifest["source"]:
+            source = candidate_source
+        elif source != candidate_source:
             raise ValueError("Candidate batches must use the same classes and real input split")
         protected.extend([directory, Path(source["root"])])
-        with (directory/"review.csv").open(newline="", encoding="utf-8-sig") as f:
-            reader = csv.DictReader(f)
+        with (directory / "review.csv").open(newline="", encoding="utf-8-sig") as handle:
+            reader = csv.DictReader(handle)
             if reader.fieldnames != ["id", "decision", "notes"]:
                 raise ValueError("review.csv header must be id,decision,notes")
             reviews = list(reader)
-        available = {r["id"] for r in manifest["records"]}
+        available = {record["id"] for record in records}
         by_id = {}
         for row in reviews:
             if row["id"] in by_id or row["id"] not in available:
@@ -593,93 +670,78 @@ def approve(args: argparse.Namespace) -> None:
             if decision not in {"", "accept", "reject"}:
                 raise ValueError("Review decision must be accept, reject, or blank")
             by_id[row["id"]] = decision
-        for item in manifest["records"]:
+        for item in records:
             if by_id.get(item["id"]) != "accept":
                 continue
             boxes = checked_item(directory, item, source["classes"])
             if item.get("kind") == "copy_paste":
                 validate_copy_paste_item(item, boxes)
-            elif item.get("kind") != "oversample":
+            elif item.get("kind") not in {"oversample", "image_pair"}:
                 raise ValueError("Unknown candidate kind")
             if item["id"] in seen_ids or item["pixels_sha256"] in seen_pixels:
                 raise ValueError(f"Duplicate approved candidate: {item['id']}")
             seen_ids.add(item["id"])
             seen_pixels.add(item["pixels_sha256"])
             selected.append((directory, item))
-        evidence.append({"candidate_manifest_sha256": json_digest(manifest), "reviews": reviews})
     if not selected:
         raise ValueError("No explicitly accepted candidates; edit review.csv first")
     out = create_output(args.out, protected)
-    approved = []
     for directory, item in selected:
-        for key in ("image", "annotation"):
-            destination = safe_path(out, item[key])
+        for name in ("image", "annotation"):
+            destination = safe_path(out, item[name])
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(safe_path(directory, item[key]), destination)
-        approved.append({k: v for k, v in item.items() if k != "detail"} | {"approved": True})
-    write_json(out/"manifest.json", {"schema": VERSION, "status": "approved", "annotation_format": "hbb8",
-                                     "source": source, "records": approved, "review_evidence": evidence})
-    with (out/"inventory.csv").open("w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(["image", "annotation", "kind", "classes_present"])
-        for item in approved:
-            writer.writerow([Path(item["image"]).name, item["annotation"], item["kind"],
-                             json.dumps(item["classes_present"], ensure_ascii=False)])
-    print(f"Approved {len(approved)} images into {out}. Add external captions.csv before training.")
-
+            shutil.copy2(safe_path(directory, item[name]), destination)
+    print(f"Approved {len(selected)} images into {out}. Use external verified captions for training.")
 
 def sheets(args: argparse.Namespace) -> None:
-    """Regenerate sheets without changing clean images, manifests or review decisions."""
     root = args.candidates.expanduser().resolve()
-    manifest = json.loads((root/"manifest.json").read_text(encoding="utf-8"))
-    if manifest.get("schema") != VERSION:
-        raise ValueError("Unsupported candidate schema")
-    build_contact_sheets(root, manifest["records"], manifest["source"]["classes"], args.sheet_size)
-    print(f"Contact sheets: {root/'review'}")
+    records, source = load_candidates(root)
+    build_contact_sheets(root, records, source["classes"], args.sheet_size)
+    print(f"Contact sheets: {root / 'review'}")
 
-
-def parser() -> argparse.ArgumentParser:
+def parser(*, utility: bool = False) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
-    sub = p.add_subparsers(dest="command", required=True)
-    g = sub.add_parser("generate", help="Create multi-object HBB composites, not automatically approved")
-    add_input_args(g)
-    add_rare_args(g)
-    g.add_argument("--count", type=int, default=500, help="Target number of composites, not pasted objects")
-    g.add_argument("--min-objects", type=int, default=1)
-    g.add_argument("--max-objects", type=int, default=4, help="Random target count per composite; may fall back to min-objects")
-    g.add_argument("--scale-min", type=float, default=.8)
-    g.add_argument("--scale-max", type=float, default=1.2)
-    g.add_argument("--context", choices=["random", "any", "same-class"], default="random",
+    if utility:
+        sub = p.add_subparsers(dest="command", required=True)
+        a = sub.add_parser("approve", help="Export accepted candidates")
+        a.add_argument("--candidates", type=Path, nargs="+", required=True)
+        a.add_argument("--out", type=Path, required=True)
+        a.set_defaults(func=approve)
+        sheets_parser = sub.add_parser("sheets", help="Regenerate candidate contact sheets")
+        sheets_parser.add_argument("--candidates", type=Path, required=True)
+        sheets_parser.add_argument("--sheet-size", type=int, default=25)
+        sheets_parser.set_defaults(func=sheets)
+        return p
+    add_input_args(p)
+    add_rare_args(p)
+    p.add_argument("--count", type=int, default=500, help="Target number of composites, not pasted objects")
+    p.add_argument("--min-objects", type=int, default=1)
+    p.add_argument("--max-objects", type=int, default=4, help="Random target count per composite; may fall back to min-objects")
+    p.add_argument("--scale-min", type=float, default=.8)
+    p.add_argument("--scale-max", type=float, default=1.2)
+    p.add_argument("--context", choices=["random", "any", "same-class"], default="random",
                    help="random/any: random-safe positions, not semantic context matching")
-    g.add_argument("--placement-regions", type=Path, help="Optional CSV: image,x0,y0,x1,y1,class; coordinates inclusive")
-    g.add_argument("--min-object-side", type=float, default=4., help="Minimum HBB side before AND after scaling")
-    g.add_argument("--edge-margin", type=int, default=5, help="Whole-crop distance from recipient edge")
-    g.add_argument("--gap", type=int, default=2, help="Clear pixels between crop supports and existing HBBs/crops")
-    g.add_argument("--max-paste-fraction", type=float, default=.30, help="Total rectangular paste area / recipient area cap")
-    g.add_argument("--max-instance-uses", type=int, default=4, help="Per original donor instance across successful composites")
-    g.add_argument("--max-donor-uses", type=int, default=8, help="Per donor image across successful composites")
-    g.add_argument("--max-recipient-uses", type=int, default=2)
-    g.add_argument("--max-group-uses", type=int, default=50, help="Combined donor/recipient appearances per source group")
-    g.add_argument("--max-border-difference", type=float, default=None, help="Optional RGB-border filter; disabled by default")
-    g.add_argument("--placement-trials", type=int, default=100)
-    g.add_argument("--donor-trials", type=int, default=40, help="Donor/scale proposals per insertion slot")
-    g.add_argument("--max-attempts", type=int, default=50000, help="Maximum recipient-composite proposals")
-    g.add_argument("--sheet-size", type=int, default=25)
-    g.add_argument("--seed", type=int, default=42)
-    g.set_defaults(func=generate)
-    a = sub.add_parser("approve", help="Export only accept rows; compatible with existing oversampled candidates")
-    a.add_argument("--candidates", type=Path, nargs="+", required=True)
-    a.add_argument("--out", type=Path, required=True)
-    a.set_defaults(func=approve)
-    s = sub.add_parser("sheets", help="Rebuild sheets only, preserving all review.csv decisions")
-    s.add_argument("--candidates", type=Path, required=True)
-    s.add_argument("--sheet-size", type=int, default=25)
-    s.set_defaults(func=sheets)
+    p.add_argument("--placement-regions", type=Path, help="Optional CSV: image,x0,y0,x1,y1,class; coordinates inclusive")
+    p.add_argument("--min-object-side", type=float, default=4., help="Minimum HBB side before AND after scaling")
+    p.add_argument("--edge-margin", type=int, default=5, help="Whole-crop distance from recipient edge")
+    p.add_argument("--gap", type=int, default=2, help="Clear pixels between crop supports and existing HBBs/crops")
+    p.add_argument("--max-paste-fraction", type=float, default=.30, help="Total rectangular paste area / recipient area cap")
+    p.add_argument("--max-instance-uses", type=int, default=4, help="Per original donor instance across successful composites")
+    p.add_argument("--max-donor-uses", type=int, default=8, help="Per donor image across successful composites")
+    p.add_argument("--max-recipient-uses", type=int, default=2)
+    p.add_argument("--max-group-uses", type=int, default=50, help="Combined donor/recipient appearances per source group")
+    p.add_argument("--max-border-difference", type=float, default=None, help="Optional RGB-border filter; disabled by default")
+    p.add_argument("--placement-trials", type=int, default=100)
+    p.add_argument("--donor-trials", type=int, default=40, help="Donor/scale proposals per insertion slot")
+    p.add_argument("--max-attempts", type=int, default=50000, help="Maximum recipient-composite proposals")
+    p.add_argument("--sheet-size", type=int, default=25)
+    p.add_argument("--seed", type=int, default=42)
+    p.set_defaults(func=generate)
     return p
 
 
 def main() -> None:
-    p = parser()
+    p = parser(utility=len(sys.argv) > 1 and sys.argv[1] in {"approve", "sheets"})
     args = p.parse_args()
     try:
         args.func(args)

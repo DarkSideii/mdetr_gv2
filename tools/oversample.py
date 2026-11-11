@@ -307,7 +307,7 @@ def augment_stack(
 
 def audit(args: argparse.Namespace) -> None:
     classes = get_classes(args)
-    records, source = load_inventory(args.root, args.manifest, classes, args.format)
+    records, source = load_inventory(args.root, args.split, classes, args.format)
     stats = count_classes(records, classes)
     out = create_output(args.out, [args.root])
     with (out / "class_counts.csv").open("w", newline="", encoding="utf-8") as f:
@@ -407,7 +407,7 @@ def _save_ready_variant(
 
 def generate(args: argparse.Namespace) -> None:
     classes = get_classes(args)
-    records, source = load_inventory(args.root, args.manifest, classes, args.format)
+    records, source = load_inventory(args.root, args.split, classes, args.format)
     rare = rare_labels(args, count_classes(records, classes), classes)
     if args.max_new < 1:
         raise ValueError("--max-new must be positive.")

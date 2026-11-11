@@ -1,6 +1,4 @@
-"""Wrap the official MMCV multiscale deformable-attention operator. Leave residual connections and
-dropout to the surrounding transformer layer.
-"""
+"""MMCV deformable attention with residuals and dropout owned by transformer layers."""
 from __future__ import annotations
 
 import torch
@@ -31,14 +29,11 @@ class OfficialMultiScaleDeformableAttention(nn.Module):
         num_heads: int,
         num_levels: int,
         num_points: int,
-        dropout: float,
         im2col_step: int = 64,
     ) -> None:
         super().__init__()
         operator = require_mmcv_operator()
-        # MMCV's module includes its own residual path when identity is omitted.
-        # We disable its internal dropout and pass a zero identity in forward so
-        # the surrounding encoder/decoder layer owns the residual and dropout.
+        # Disable MMCV's dropout; forward also supplies a zero residual.
         self.attention = operator(
             embed_dims=d_model,
             num_heads=num_heads,

@@ -22,10 +22,19 @@ data:
     color_jitter: 0.1
     blur: 0.05
     noise_std: 0.01
+    zoom_crop_probability: 0.0
+    zoom_crop_sizes: []
+    zoom_anneal_epochs: 0
   holdout:
     fraction: 0.1
     seed: 42
+    manifest_path: outputs/gv2_fair1m/train_val_split.json
+  synthetic:
+    root: null
+    captions: null
+    oversample_root: null
 model:
+  num_queries: 300
   deformable_backend: mmcv
   use_p2: false
   d_model: 256
@@ -42,6 +51,8 @@ model:
     model_name: openai/clip-vit-base-patch32
     local_files_only: false
     frozen: true
+    max_candidate_spans: 8
+    min_span_confidence: 0.25
   position:
     mode: reference_rope
     rope_base: 100.0
@@ -52,28 +63,21 @@ model:
   decoder:
     layers: 6
     cross_num_points: 4
-  dynamic_queries:
-    max_queries: 500
-    min_queries: 50
-    score_threshold: 0.05
-    per_token_seed: 1
 loss:
   matcher:
-    token: 1.0
+    phrase: 1.0
     l1: 5.0
     gsiou: 2.0
   weights:
-    encoder_token: 2.0
-    encoder_intermediate_token: 0.5
-    encoder_objectness: 2.0
-    encoder_l1: 2.5
-    encoder_gsiou: 1.0
-    decoder_token: 1.0
+    encoder_span: 1.0
+    pan_region_text: 1.0
+    decoder_phrase: 1.0
     decoder_l1: 5.0
     decoder_gsiou: 2.0
     decoder_auxiliary: 1.0
-  no_object_weight: 0.1
-  encoder_token_negative_ratio: 3.0
+  focal:
+    alpha: 0.25
+    gamma: 2.0
   gsiou:
     gamma: -3.0
     kappa: 16.0
@@ -88,47 +92,32 @@ optimizer:
   betas: [0.9, 0.999]
   eps: 1.0e-08
 scheduler:
-  type: cosine
-  warmup_fraction: 0.05
+  type: constant
+  warmup_fraction: 0.0
   min_lr_ratio: 0.01
-  step_drop_last_epochs: 10
   step_gamma: 0.1
+  step_drop_last_epochs: 20
 training:
   device: cuda
-  precision: bf16
+  precision: fp32
   batch_size: 8
   accumulation_steps: 4
   workers: 4
   gradient_clip_norm: 0.1
   print_every: 20
   seed: 42
-  output_dir: outputs/gv2_fair1m_restart
+  output_dir: outputs/gv2_fair1m
   metrics:
     iou_threshold: 0.5
-    seed_topk: [100, 200, 300, 500]
   phases:
     encoder_pretrain:
-      epochs: 200
+      epochs: 50
       encoder_lr_scale: 1.0
-    decoder_handoff:
-      epochs: 30
-      decoder_lr_scale: 1.0
-      auxiliary_start: 0.25
-      auxiliary_end: 1.0
     joint:
-      epochs: 38
+      epochs: 200
       encoder_lr_scale: 0.25
       decoder_lr_scale: 1.0
       encoder_loss_scale: 0.5
       auxiliary_scale: 1.0
       coco_eval: true
-    localization:
-      epochs: 10
-      encoder_lr_scale: 0.1
-      decoder_lr_scale: 1.0
-      encoder_loss_scale: 0.25
-      decoder_token_scale: 0.5
-      decoder_l1_scale: 1.0
-      decoder_gsiou_scale: 1.0
-      auxiliary_scale: 0.5
-      coco_eval: true
+
