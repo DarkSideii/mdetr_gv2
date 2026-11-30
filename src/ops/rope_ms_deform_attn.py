@@ -160,9 +160,9 @@ def _sample_multiscale_projected_features(
     return torch.stack(sampled_levels, dim=3)
 
 
-# Optional inference implementations. The reference path remains the default.
+# Use the validated fused kernel by default when the inference guards allow it.
 _ROPE_MODES = ("native", "fused_rope", "fused_key_qk")
-_ROPE_INFERENCE_MODE = os.environ.get("MDETR_GV2_ROPE_IMPL", "native")
+_ROPE_INFERENCE_MODE = os.environ.get("MDETR_GV2_ROPE_IMPL", "fused_key_qk")
 if _ROPE_INFERENCE_MODE not in _ROPE_MODES:
     raise ValueError("MDETR_GV2_ROPE_IMPL must be native, fused_rope or fused_key_qk.")
 _ROPE_CALLS = dict.fromkeys(_ROPE_MODES, 0)
