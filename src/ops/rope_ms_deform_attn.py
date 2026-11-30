@@ -6,7 +6,9 @@ from __future__ import annotations
 
 
 import math
+import os
 import warnings
+from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
@@ -117,6 +119,173 @@ def _sample_multiscale_projected_features(
     for level, (height_tensor, width_tensor) in enumerate(spatial_shapes):
         height = int(height_tensor.item())
         width = int(width_tensor.item())
+        value = level_values[level].permute(0, 2, 3, 1).reshape(
+            batch * num_heads,
+            head_dim,
+            height,
+            width,
+        )
+        grid = (2.0 * sampling_locations[:, :, :, level] - 1.0).transpose(1, 2)
+        grid = grid.reshape(batch * num_heads, grid.shape[2], grid.shape[3], 2)
+
+        # grid_sample is more numerically reliable in fp32 for the extra K path.
+        sample_dtype = value.dtype
+        if value.dtype in {torch.float16, torch.bfloat16}:
+            sampled = F.grid_sample(
+                value.float(),
+                grid.float(),
+                mode="bilinear",
+                padding_mode="zeros",
+                align_corners=False,
+            ).to(sample_dtype)
+        else:
+            sampled = F.grid_sample(
+                value,
+                grid.to(value.dtype),
+                mode="bilinear",
+                padding_mode="zeros",
+                align_corners=False,
+            )
+
+        # B*H,D,Q,P -> B,Q,H,P,D
+        sampled = sampled.reshape(
+            batch,
+            num_heads,
+            head_dim,
+            sampling_locations.shape[1],
+            sampling_locations.shape[4],
+        ).permute(0, 3, 1, 4, 2)
+        sampled_levels.append(sampled)
+
+    return torch.stack(sampled_levels, dim=3)
+
+
+# Optional inference implementations. The reference path remains the default.
+_ROPE_MODES = ("native", "fused_rope", "fused_key_qk")
+_ROPE_INFERENCE_MODE = os.environ.get("MDETR_GV2_ROPE_IMPL", "native")
+if _ROPE_INFERENCE_MODE not in _ROPE_MODES:
+    raise ValueError("MDETR_GV2_ROPE_IMPL must be native, fused_rope or fused_key_qk.")
+_ROPE_CALLS = dict.fromkeys(_ROPE_MODES, 0)
+_ROPE_FALLBACKS = 0
+
+
+def set_rope_inference_mode(mode: str) -> None:
+    """Select the process-local implementation before starting inference."""
+    if mode not in _ROPE_MODES:
+        raise ValueError(f"Unknown RoPE inference mode: {mode!r}.")
+    global _ROPE_INFERENCE_MODE
+    _ROPE_INFERENCE_MODE = mode
+
+
+def rope_inference_stats(*, reset: bool = False) -> dict:
+    """Return successful dispatch counts, optionally resetting them afterward."""
+    global _ROPE_FALLBACKS
+    stats = {"mode": _ROPE_INFERENCE_MODE, "calls": dict(_ROPE_CALLS),
+             "fallback_calls": _ROPE_FALLBACKS}
+    if reset:
+        for mode in _ROPE_MODES:
+            _ROPE_CALLS[mode] = 0
+        _ROPE_FALLBACKS = 0
+    return stats
+
+
+@lru_cache(maxsize=None)
+def _validated_cuda_device(device: torch.device) -> bool:
+    # Only the DGX Spark GB10 FP32 path has full-model validation.
+    return (torch.version.cuda is not None
+            and torch.cuda.get_device_capability(device) == (12, 1)
+            and "gb10" in torch.cuda.get_device_name(device).lower())
+
+
+@lru_cache(maxsize=1)
+def _load_sampled_key_dot():
+    try:
+        from .rope_key_qk_triton import sampled_key_dot
+    except ImportError:
+        return None
+    return sampled_key_dot
+
+
+def _select_inference_mode(module, query, value, key, reference_points,
+                           spatial_shapes, level_start_index, valid_ratios):
+    mode = _ROPE_INFERENCE_MODE
+    if (mode == "native" or module.training or torch.is_grad_enabled()
+            or not query.is_cuda or torch.is_autocast_enabled("cuda")
+            or torch.get_float32_matmul_precision() != "highest"
+            or torch.backends.cuda.matmul.allow_tf32
+            or torch.backends.cudnn.allow_tf32):
+        return "native"
+    floats = (query, value, key, reference_points, module.rope.inv_freq)
+    if valid_ratios is not None:
+        floats += (valid_ratios,)
+    if any(t.dtype != torch.float32 or t.device != query.device for t in floats):
+        return "native"
+    if (spatial_shapes.device != query.device
+            or level_start_index.device != query.device
+            or spatial_shapes.dtype != torch.int64
+            or level_start_index.dtype != torch.int64):
+        return "native"
+    if not _validated_cuda_device(query.device):
+        return "native"
+    if (query.shape[0] != 1 or query.shape[1] not in (300, 10164)
+            or value.shape[:2] != (1, 10164)
+            or (module.num_heads, module.head_dim, module.num_levels, module.num_points)
+            != (8, 32, 3, 4)
+            or reference_points.ndim != 4
+            or reference_points.shape[-1] not in (2, 4)
+            or level_start_index.shape != (3,)):
+        return "native"
+    return mode
+
+
+def rotary_dot(q, k, qcoords, kcoords, inv_freq, scale):
+    # Same separate query/key rotations and frequencies as the complex reference.
+    # Compiling this region can fuse pointwise operations and the reduction.
+    def components(x, coords):
+        scaled = coords.float() * scale
+        phase = torch.cat((scaled[..., 0:1] * inv_freq,
+                           scaled[..., 1:2] * inv_freq), dim=-1)
+        c, s = phase.cos(), phase.sin()
+        re, im = x[..., 0::2], x[..., 1::2]
+        return re * c - im * s, re * s + im * c
+    qr, qi = components(q, qcoords)
+    kr, ki = components(k, kcoords)
+    return torch.stack((qr * kr, qi * ki), dim=-1).flatten(-2).sum(dim=-1)
+
+
+@lru_cache(maxsize=1)
+def _compiled_rotary_dot():
+    return torch.compile(rotary_dot, backend="inductor", fullgraph=True, dynamic=False)
+
+
+def _sample_multiscale_projected_features_from_pairs(
+    projected: torch.Tensor,
+    spatial_shapes: list[list[int]],
+    sampling_locations: torch.Tensor,
+) -> torch.Tensor:
+    """Sample projected K features at deformable locations.
+
+    Args:
+        projected: [B, S, H, D]
+        spatial_shapes: [L, 2] in (height, width)
+        sampling_locations: [B, Q, H, L, P, 2] normalized x/y
+
+    Returns:
+        [B, Q, H, L, P, D]
+    """
+    if projected.ndim != 4:
+        raise ValueError("projected features must be [B,S,H,D].")
+    batch, _, num_heads, head_dim = projected.shape
+    if sampling_locations.shape[0] != batch or sampling_locations.shape[2] != num_heads:
+        raise ValueError("Sampling locations do not match projected features.")
+
+    sizes = [height * width for height, width in spatial_shapes]
+    if sum(sizes) != projected.shape[1]:
+        raise ValueError("spatial_shapes do not sum to the projected sequence length.")
+
+    level_values = projected.split(sizes, dim=1)
+    sampled_levels: list[torch.Tensor] = []
+    for level, (height, width) in enumerate(spatial_shapes):
         value = level_values[level].permute(0, 2, 3, 1).reshape(
             batch * num_heads,
             head_dim,
@@ -331,8 +500,30 @@ class RoPEKeyAwareMultiScaleDeformableAttention(nn.Module):
 
         batch, num_queries, _ = query.shape
         num_values = value.shape[1]
-        if int(spatial_shapes.prod(dim=1).sum().item()) != num_values:
+        mode = _select_inference_mode(
+            self, query, value, key, reference_points, spatial_shapes,
+            level_start_index, valid_ratios,
+        )
+        shape_pairs = None
+        if mode == "native":
+            num_spatial_values = int(spatial_shapes.prod(dim=1).sum().item())
+        else:
+            shape_pairs = spatial_shapes.detach().cpu().tolist()
+            num_spatial_values = sum(h * w for h, w in shape_pairs)
+        if num_spatial_values != num_values:
             raise ValueError("spatial_shapes do not sum to the value length.")
+
+        sampled_key_dot = None
+        if mode == "fused_key_qk":
+            # The fixed-shape kernel assumes canonical positive level sizes
+            # and starts. Validate the geometry before launching it.
+            if (shape_pairs == [[88, 88], [44, 44], [22, 22]]
+                    and level_start_index.detach().cpu().tolist() == [0, 7744, 9680]):
+                sampled_key_dot = _load_sampled_key_dot()
+            if sampled_key_dot is None:
+                mode = "native"
+        elif mode == "fused_rope" and shape_pairs != [[88, 88], [44, 44], [22, 22]]:
+            mode = "native"
 
         query_heads = self.query_projection(query).view(
             batch,
@@ -366,30 +557,53 @@ class RoPEKeyAwareMultiScaleDeformableAttention(nn.Module):
             reference_points,
             spatial_shapes,
         )
-        sampled_keys = _sample_multiscale_projected_features(
-            key_heads,
-            spatial_shapes,
-            sampling_locations,
-        )
+        if mode == "fused_key_qk":
+            query_coordinates = self._physical_coordinates(reference_points[..., :2], valid_ratios)
+            sampled_coordinates = self._physical_coordinates(sampling_locations, valid_ratios)
+            qk_logits = sampled_key_dot(
+                key_heads, query_heads, spatial_shapes, level_start_index,
+                sampling_locations, query_coordinates, sampled_coordinates,
+                self.rope.inv_freq, self.rope.coordinate_scale,
+            ) / math.sqrt(self.head_dim)
+        elif mode == "fused_rope":
+            sampled_keys = _sample_multiscale_projected_features_from_pairs(
+                key_heads, shape_pairs, sampling_locations,
+            )
+            query_coordinates = self._physical_coordinates(
+                reference_points[..., :2], valid_ratios,
+            )
+            sampled_coordinates = self._physical_coordinates(sampling_locations, valid_ratios)
+            expanded_queries = query_heads[:, :, :, None, None, :]
+            qk_logits = _compiled_rotary_dot()(
+                expanded_queries, sampled_keys,
+                query_coordinates[:, :, None, :, None, :], sampled_coordinates,
+                self.rope.inv_freq, self.rope.coordinate_scale,
+            ) / math.sqrt(self.head_dim)
+        else:
+            sampled_keys = _sample_multiscale_projected_features(
+                key_heads,
+                spatial_shapes,
+                sampling_locations,
+            )
 
-        query_coordinates = self._physical_coordinates(
-            reference_points[..., :2],
-            valid_ratios,
-        )
-        sampled_coordinates = self._physical_coordinates(
-            sampling_locations,
-            valid_ratios,
-        )
-        expanded_queries = query_heads[:, :, :, None, None, :]
-        rotated_queries = self.rope(
-            expanded_queries,
-            query_coordinates[:, :, None, :, None, :],
-        )
-        rotated_keys = self.rope(sampled_keys, sampled_coordinates)
+            query_coordinates = self._physical_coordinates(
+                reference_points[..., :2],
+                valid_ratios,
+            )
+            sampled_coordinates = self._physical_coordinates(
+                sampling_locations,
+                valid_ratios,
+            )
+            expanded_queries = query_heads[:, :, :, None, None, :]
+            rotated_queries = self.rope(
+                expanded_queries,
+                query_coordinates[:, :, None, :, None, :],
+            )
+            rotated_keys = self.rope(sampled_keys, sampled_coordinates)
 
-        qk_logits = (
-            rotated_queries.float() * rotated_keys.float()
-        ).sum(dim=-1) / math.sqrt(self.head_dim)
+            qk_logits = (
+                rotated_queries.float() * rotated_keys.float()
+            ).sum(dim=-1) / math.sqrt(self.head_dim)
         geometric_bias = self.attention_weights(query).view(
             batch,
             num_queries,
@@ -423,4 +637,9 @@ class RoPEKeyAwareMultiScaleDeformableAttention(nn.Module):
                 sampling_locations,
                 attention,
             )
-        return self.output_projection(output)
+        output = self.output_projection(output)
+        global _ROPE_FALLBACKS
+        _ROPE_CALLS[mode] += 1
+        if mode == "native" and _ROPE_INFERENCE_MODE != "native":
+            _ROPE_FALLBACKS += 1
+        return output
