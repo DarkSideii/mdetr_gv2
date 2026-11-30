@@ -105,50 +105,6 @@ In `reference_rope` mode:
 
 RoPE coordinates account for feature-level valid ratios so padding does not change the positional frame. Both encoder self-attention and decoder image cross-attention use this path. Decoder query self-attention remains standard MHA. The `sine_2d` alternative uses the official MMCV deformable-attention module.
 
-
-### Optional FP32 inference optimization
-
-The original reference implementation is the default and remains the training
-path. For the validated DGX Spark (GB10, CUDA, FP32, TF32 disabled, batch 1,
-704 × 704, 300 decoder queries), select an optimized path before importing
-the model:
-
-```bash
-export MDETR_GV2_ROPE_IMPL=fused_key_qk
-```
-
-- `native`: original reference implementation (default).
-- `fused_rope`: optional compiled real-valued rotary dot product and consolidated
-  shape metadata reads.
-- `fused_key_qk`: optional Triton fused bilinear key sampling and rotary dot
-  product, avoiding the materialized sampled-key tensor. MMCV value aggregation,
-  geometric bias, softmax, projections, query count and all learned weights are
-  unchanged. Requires compatible Triton (validated with 3.8.0). No retraining or
-  checkpoint conversion is required.
-
-The optimized paths are guarded for eval/no-grad execution on GB10, FP32
-operands without autocast or TF32, and the audited workload. Unsupported modes
-of execution use the original reference path; kernel execution errors are
-not silently suppressed. For timing, disable TF32 for both matmul and cuDNN
-and use `torch.set_float32_matmul_precision("highest")`. Inspect
-`src.ops.rope_ms_deform_attn.rope_inference_stats()` to confirm nine optimized
-attention calls per full forward and zero fallbacks. Set the mode back to
-`native` to obtain reference predictions.
-
-The pre-integration paired evaluation used all 1,024 DOTA-v1.5 and 1,834 FAIR1M
-test chips at FP32. All reported COCO AP metrics were unchanged at one
-decimal percentage point, and helicopter/bus recall at 1/10/100/300 was
-unchanged. The Triton path is numerically non-bitwise-equivalent; strict
-box/logit tolerances were exceeded on some chips. The largest AP change was
-less than 0.00022 percentage points. The final native integration must be
-rechecked on the target GPU before using its timing in publication.
-
-Run the focused regression tests with:
-
-```bash
-python -m pytest tests/test_rope_attention.py tests/test_rope_inference.py
-```
-
 ## Matching and losses
 
 Phase 1 uses two encoder-side objectives:
