@@ -4,6 +4,8 @@ MDETR-Gv2 is the follow-up to **MDETR-G (Modulated Detection Transformer–Geosp
 
 ## Data
 
+**Dataset downloads:** [DOTA-v1.5 and FAIR1M (Google Drive)](https://drive.google.com/drive/folders/11rF7ty1LLsEBGROl5w_gRJaJS-HBbTud?usp=sharing)
+
 Images are **704 × 704** chips. The chipping utilities support **25% overlap** (528-pixel stride), clip source polygons to each chip, and convert accepted objects to chip-local HBB annotations:
 
 ```text
