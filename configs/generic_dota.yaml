@@ -1,0 +1,147 @@
+# Copyright 2026 Nicholas W. Harvey
+# SPDX-License-Identifier: Apache-2.0
+
+project: mdetr-gv2-dota
+
+data:
+  dataset_type: dota
+  root: /path/to/dotav15_chips_704
+  image_size: 704
+  strict_caption_phrases: true
+
+  splits:
+    train:
+      directory: train
+      annotation_dir: annotations
+      captions: train/dotav1.5_train_captions.csv
+      caption_policy: random
+
+    test:
+      directory: val
+      annotation_dir: annotations
+      captions: val/dotav1.5_test_captions.csv
+      caption_policy: first
+
+  augmentation:
+    horizontal_flip: 0.5
+    vertical_flip: 0.5
+    rotate90: 0.5
+    color_jitter: 0.1
+    blur: 0.05
+    noise_std: 0.01
+    # Joint-training defaults. Disable zoom with the Phase 1 command in the README.
+    zoom_crop_probability: 0.5
+    zoom_crop_sizes: [576, 608, 640, 672, 704]
+    zoom_anneal_epochs: 180
+
+  holdout:
+    fraction: 0.1
+    seed: 42
+    manifest_path: outputs/gv2_dota/train_val_split.json
+
+  # Optional synthetic training data; disabled by default in both phases.
+  synthetic:
+    root: null
+    captions: null
+    oversample_root: null
+
+model:
+  deformable_backend: mmcv
+  use_p2: false
+
+  d_model: 256
+  num_heads: 8
+  num_feature_levels: 3
+  dim_feedforward: 1024
+  dropout: 0.1
+
+  num_queries: 300
+
+  backbone:
+    name: cspdarknet53
+    pretrained: true
+
+  neck:
+    num_blocks: 2
+
+  text:
+    model_name: openai/clip-vit-base-patch32
+    local_files_only: false
+    frozen: true
+    max_candidate_spans: 8
+    min_span_confidence: 0.25
+
+  encoder:
+    layers: 3
+    num_points: 4
+
+  decoder:
+    layers: 6
+    cross_num_points: 4
+
+loss:
+  matcher:
+    phrase: 1.0
+    l1: 5.0
+    giou: 2.0
+
+  weights:
+    encoder_span: 1.0
+    pan_region_text: 1.0
+    decoder_phrase: 1.0
+    decoder_l1: 5.0
+    decoder_giou: 2.0
+    decoder_auxiliary: 1.0
+
+  focal:
+    alpha: 0.25
+    gamma: 2.0
+
+optimizer:
+  lr_backbone: 1.0e-05
+  lr_main: 0.0001
+  lr_text_projection: 5.0e-05
+  lr_text_encoder: 1.0e-06
+  lr_heads: 0.0002
+  lr_deformable_projections: 5.0e-05
+
+  weight_decay: 0.0001
+  betas: [0.9, 0.999]
+  eps: 1.0e-08
+
+# Shared scheduler settings; use constant LR for Phase 1 via the README command.
+scheduler:
+  type: step
+  warmup_fraction: 0.0
+  min_lr_ratio: 0.01
+  step_gamma: 0.1
+  step_drop_last_epochs: 20
+
+training:
+  device: cuda
+  precision: fp32
+  batch_size: 8
+  accumulation_steps: 4
+  workers: 4
+
+  gradient_clip_norm: 0.1
+  print_every: 20
+  seed: 42
+
+  output_dir: outputs/gv2_dota
+
+  metrics:
+    iou_threshold: 0.5
+
+  phases:
+    encoder_pretrain:
+      epochs: 50
+      encoder_lr_scale: 1.0
+
+    joint:
+      epochs: 200
+      encoder_lr_scale: 0.25
+      decoder_lr_scale: 1.0
+      encoder_loss_scale: 0.5
+      auxiliary_scale: 1.0
+      coco_eval: true

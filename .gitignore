@@ -1,0 +1,31 @@
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Python packaging metadata
+*.egg-info/
+
+# Training outputs / checkpoints
+outputs/
+*.pt
+*.pth
+*.ckpt
+
+# MMCV source/build
+/mmcv
+/mmcv_build.log
+
+# Local training configs
+/configs/gv2_dota.yaml
+/configs/gv2_fair1m.yaml
+
+*.txt
+
+# Local environments, secrets, and caches
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+.ruff_cache/
